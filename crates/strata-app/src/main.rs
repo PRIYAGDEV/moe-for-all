@@ -21,16 +21,27 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-const BG_CANVAS: Color32 = Color32::from_rgb(0x0D, 0x11, 0x17);
-const BG_PANEL: Color32 = Color32::from_rgb(0x16, 0x1B, 0x22);
-const BG_CARD: Color32 = Color32::from_rgb(0x1F, 0x29, 0x37);
-const BG_CODE: Color32 = Color32::from_rgb(0x09, 0x0C, 0x10);
-const ACCENT: Color32 = Color32::from_rgb(0x3B, 0x82, 0xF6);
-const DANGER: Color32 = Color32::from_rgb(0xEF, 0x44, 0x44);
-const SUCCESS: Color32 = Color32::from_rgb(0x22, 0xC5, 0x5E);
-const AMBER: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-const TEXT_MUTED: Color32 = Color32::from_rgb(0x9C, 0xA3, 0xAF);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(0x30, 0x36, 0x3D);
+const BG_CANVAS: Color32 = Color32::from_rgb(15, 23, 42); // #0F172A OLED Canvas
+const BG_PANEL: Color32 = Color32::from_rgb(19, 27, 46); // #131B2E Sidebar / Panel
+const BG_CARD: Color32 = Color32::from_rgb(27, 35, 54); // #1B2336 Card
+const BG_INPUT: Color32 = Color32::from_rgb(39, 47, 66); // #272F42 Muted / Input
+const BG_CODE: Color32 = Color32::from_rgb(9, 14, 26); // Deep OLED code block
+const BG_USER_BUBBLE: Color32 = Color32::from_rgb(23, 37, 74); // Tinted user message card
+const ACCENT: Color32 = Color32::from_rgb(59, 130, 246); // #3B82F6 Electric Blue
+const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248); // #38BDF8 Info / Highlight
+const DANGER: Color32 = Color32::from_rgb(239, 68, 68); // #EF4444 Unload / Stop / Danger
+const SUCCESS: Color32 = Color32::from_rgb(34, 197, 94); // #22C55E Primary CTA / Emerald
+const AMBER: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B Hybrid / Warning
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(248, 250, 252); // #F8FAFC Foreground
+const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184); // #94A3B8 Muted text
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(51, 65, 85); // #334155 Subtle 1px border
+const BORDER_HOVER: Color32 = Color32::from_rgb(71, 85, 105); // #475569 Hover border
+
+const STARTER_PROMPTS: [&str; 3] = [
+    "Write a Python linked-list reverser",
+    "Build a 3D Three.js interactive page",
+    "Explain MoE routing in 5 bullets",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
@@ -686,9 +697,19 @@ impl MoeForAllApp {
 
     fn render_library_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Model Library").strong().size(13.5));
+            ui.label(
+                RichText::new("Model Library")
+                    .strong()
+                    .size(13.5)
+                    .color(TEXT_PRIMARY),
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Rescan").clicked() {
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
+                if ui
+                    .button("Rescan")
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.backend
                         .send(AppCommand::ScanModels(PathBuf::from(&self.models_dir)));
                 }
@@ -696,21 +717,28 @@ impl MoeForAllApp {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 72.0).max(120.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.models_dir)
-                    .desired_width(198.0)
+                    .desired_width(input_w)
                     .hint_text(r"C:\models"),
             );
-            if ui.button("Scan").clicked() {
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+            if ui
+                .button("Scan")
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
                 self.backend
                     .send(AppCommand::ScanModels(PathBuf::from(&self.models_dir)));
             }
         });
         ui.add_space(8.0);
 
+        let list_max_h = (ui.available_height() - 190.0).max(160.0);
         egui::ScrollArea::vertical()
             .id_salt("model_list")
-            .max_height(300.0)
+            .max_height(list_max_h)
             .show(ui, |ui| {
                 if self.models.is_empty() {
                     ui.label(
@@ -726,24 +754,30 @@ impl MoeForAllApp {
                     let is_loaded_card = self.active_model.is_some()
                         && self.loaded_model_path.as_ref() == Some(&m.path);
                     let border = if is_loaded_card {
-                        Stroke::new(1.5_f32, SUCCESS)
+                        Stroke::new(2.0_f32, SUCCESS)
                     } else if selected {
-                        Stroke::new(1.5_f32, ACCENT)
+                        Stroke::new(2.0_f32, ACCENT_CYAN)
                     } else {
                         Stroke::new(1.0_f32, BORDER_SUBTLE)
                     };
                     egui::Frame::new()
                         .fill(BG_CARD)
                         .corner_radius(CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(8))
+                        .inner_margin(egui::Margin::same(10))
                         .stroke(border)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             if ui
-                                .selectable_label(
-                                    selected,
-                                    RichText::new(&m.name).strong().size(13.0),
+                                .add(
+                                    egui::Label::new(
+                                        RichText::new(&m.name)
+                                            .strong()
+                                            .size(13.5)
+                                            .color(TEXT_PRIMARY),
+                                    )
+                                    .sense(egui::Sense::click()),
                                 )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
                                 self.selected_idx = Some(idx);
@@ -751,14 +785,15 @@ impl MoeForAllApp {
                             ui.add_space(2.0);
                             ui.horizontal_wrapped(|ui| {
                                 egui::Frame::new()
-                                    .fill(ACCENT.linear_multiply(0.25))
+                                    .fill(ACCENT.linear_multiply(0.22))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .stroke(Stroke::new(1.0_f32, ACCENT_CYAN.linear_multiply(0.5)))
                                     .show(ui, |ui| {
                                         ui.label(
                                             RichText::new(&m.architecture)
                                                 .size(10.5)
-                                                .color(Color32::WHITE),
+                                                .color(ACCENT_CYAN),
                                         );
                                     });
                                 Self::render_fit_badge(ui, m.total_bytes, m.expert_count > 0, &self.hw);
@@ -780,19 +815,31 @@ impl MoeForAllApp {
                                     .add_enabled(
                                         !self.is_loading,
                                         egui::Button::new(
-                                            RichText::new("Unload").color(Color32::WHITE),
+                                            RichText::new("Unload")
+                                                .strong()
+                                                .color(TEXT_PRIMARY),
                                         )
-                                        .fill(DANGER),
+                                        .fill(DANGER)
+                                        .corner_radius(CornerRadius::same(6)),
                                     )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     unload_clicked = true;
                                 }
                             } else {
-                                let load_btn = ui.add_enabled(
-                                    !self.is_loading && !self.is_generating,
-                                    egui::Button::new("Load").fill(ACCENT),
-                                );
+                                let load_btn = ui
+                                    .add_enabled(
+                                        !self.is_loading && !self.is_generating,
+                                        egui::Button::new(
+                                            RichText::new("Load")
+                                                .strong()
+                                                .color(BG_CANVAS),
+                                        )
+                                        .fill(SUCCESS)
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
                                 if load_btn.clicked() {
                                     load_clicked = Some(idx);
                                 }
@@ -813,7 +860,12 @@ impl MoeForAllApp {
         } else {
             ("Auto-Profile", self.current_plan())
         };
-        ui.label(RichText::new(profile_title).strong().size(13.5));
+        ui.label(
+            RichText::new(profile_title)
+                .strong()
+                .size(13.5)
+                .color(TEXT_PRIMARY),
+        );
         if let Some(plan) = shown_plan {
             egui::Frame::new()
                 .fill(BG_CARD)
@@ -821,6 +873,7 @@ impl MoeForAllApp {
                 .inner_margin(egui::Margin::same(8))
                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new(format!(
                             "Backend: {:?}\nCtx: {}  |  Threads: {}\nCPU MoE: {}  |  KV: {}/{}",
@@ -831,7 +884,8 @@ impl MoeForAllApp {
                             plan.ctk,
                             plan.ctv
                         ))
-                        .size(11.5),
+                        .size(11.5)
+                        .color(TEXT_PRIMARY),
                     );
                     ui.add_space(4.0);
                     ui.label(RichText::new(&plan.reason).size(11.0).color(TEXT_MUTED));
@@ -848,8 +902,13 @@ impl MoeForAllApp {
         if ui
             .add_enabled(
                 !self.is_generating,
-                egui::Button::new("+ New Chat").min_size(egui::vec2(252.0, 28.0)),
+                egui::Button::new(RichText::new("+ New Chat").strong().color(TEXT_PRIMARY))
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(egui::vec2(ui.available_width(), 32.0)),
             )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
             self.clear_chat();
@@ -908,9 +967,10 @@ impl MoeForAllApp {
 
         let mut run_browse = false;
         ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 82.0).max(120.0);
             let search_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.hf_query)
-                    .desired_width(188.0)
+                    .desired_width(input_w)
                     .hint_text("Search all Hugging Face models..."),
             );
             if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
@@ -918,8 +978,10 @@ impl MoeForAllApp {
                 self.clear_hub_quants();
                 run_browse = true;
             }
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 5.0);
             if ui
                 .add_enabled(!self.hf_searching, egui::Button::new("Search"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
             {
                 self.hf_limit = 30;
@@ -937,6 +999,7 @@ impl MoeForAllApp {
             ] {
                 if ui
                     .selectable_label(self.hf_sort == s, RichText::new(s.label()).size(11.0))
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                     && self.hf_sort != s
                 {
@@ -961,13 +1024,16 @@ impl MoeForAllApp {
         }
 
         ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 82.0).max(120.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.hf_repo_input)
-                    .desired_width(188.0)
+                    .desired_width(input_w)
                     .hint_text("owner/repo-GGUF"),
             );
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 5.0);
             if ui
                 .add_enabled(!self.hf_searching, egui::Button::new("Quants"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
                 && !self.hf_repo_input.trim().is_empty()
             {
@@ -1264,16 +1330,32 @@ impl MoeForAllApp {
                 }
                 let url = format!("http://127.0.0.1:{}", self.api_port);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(&url).monospace().size(12.0).color(Color32::WHITE));
-                    if ui.small_button("Copy URL").clicked() {
+                    ui.label(
+                        RichText::new(&url)
+                            .monospace()
+                            .size(12.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                    if ui
+                        .small_button("Copy URL")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         ui.ctx().copy_text(url);
                     }
                 });
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
                     ui.label(RichText::new("Port:").size(11.5).color(TEXT_MUTED));
                     for port in [11435u16, 11434u16, 8080u16] {
                         let active = self.api_port == port;
-                        if ui.selectable_label(active, format!("{}", port)).clicked() && !active {
+                        if ui
+                            .selectable_label(active, format!("{}", port))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                            && !active
+                        {
                             self.restart_api(self.api_enabled, port);
                         }
                     }
@@ -1289,23 +1371,33 @@ impl MoeForAllApp {
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                    ui.spacing_mut().item_spacing.x = 5.0;
                     ui.label(RichText::new("Bearer:").size(11.0).color(TEXT_MUTED));
                     if ui
                         .add(
                             egui::TextEdit::singleline(&mut self.api_token)
-                                .desired_width(126.0)
+                                .desired_width(102.0)
                                 .hint_text("(optional — empty disables auth)"),
                         )
                         .changed()
                     {
                         self.sync_api_token();
                     }
-                    if ui.small_button("Copy").clicked() {
+                    if ui
+                        .small_button("Copy")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         ui.ctx().copy_text(self.api_token.clone());
                         self.copied_flash_until =
                             Some(Instant::now() + std::time::Duration::from_secs(2));
                     }
-                    if ui.small_button("New").clicked() {
+                    if ui
+                        .small_button("New")
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         self.api_token = api_server::generate_api_token();
                         self.sync_api_token();
                     }
@@ -1356,7 +1448,12 @@ impl MoeForAllApp {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(title).strong().size(11.5));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Copy").clicked() {
+                            ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                            if ui
+                                .small_button("Copy")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
                                 ui.ctx().copy_text(snippet.to_string());
                                 self.copied_flash_until = Some(
                                     Instant::now() + std::time::Duration::from_secs(2),
@@ -1470,12 +1567,13 @@ impl MoeForAllApp {
             .selected_text(ctx_label)
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut self.ctx_override, 0, "Auto");
-                for c in [4096usize, 8192, 16384, 32768] {
+                for c in [4096usize, 8192, 16384, 32768, 49152] {
                     ui.selectable_value(&mut self.ctx_override, c, format!("{}", c));
                 }
             });
 
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
             ui.label(RichText::new("Max Tokens:").size(11.5).color(TEXT_MUTED));
             for (lbl, val) in [
                 ("Unlimited", 0usize),
@@ -1484,7 +1582,11 @@ impl MoeForAllApp {
                 ("8192", 8192),
                 ("16384", 16384),
             ] {
-                if ui.selectable_label(self.max_tokens == val, lbl).clicked() {
+                if ui
+                    .selectable_label(self.max_tokens == val, lbl)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.max_tokens = val;
                 }
             }
@@ -1499,10 +1601,11 @@ impl MoeForAllApp {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.label(RichText::new("HF Token:").size(11.5).color(TEXT_MUTED));
+            let tok_w = (ui.available_width() - 8.0).max(120.0);
             ui.add(
                 egui::TextEdit::singleline(&mut self.hf_token)
                     .password(true)
-                    .desired_width(170.0)
+                    .desired_width(tok_w)
                     .hint_text("hf_... (optional, gated repos)"),
             );
         });
@@ -1511,11 +1614,120 @@ impl MoeForAllApp {
         if ui
             .add_enabled(
                 !self.is_generating,
-                egui::Button::new("+ New Chat").min_size(egui::vec2(252.0, 28.0)),
+                egui::Button::new(RichText::new("+ New Chat").strong().color(TEXT_PRIMARY))
+                    .fill(BG_INPUT)
+                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(6))
+                    .min_size(egui::vec2(ui.available_width(), 32.0)),
             )
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
             self.clear_chat();
+        }
+    }
+
+    fn render_sidebar_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 6.0);
+            for (tab, label) in [
+                (SidebarTab::Library, "Library"),
+                (SidebarTab::ModelHub, "Model Hub"),
+                (SidebarTab::ApiSettings, "API & Settings"),
+            ] {
+                let active = self.sidebar_tab == tab;
+                let btn = egui::Button::new(
+                    RichText::new(label)
+                        .size(12.0)
+                        .strong()
+                        .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(if active { BG_CARD } else { Color32::TRANSPARENT })
+                .stroke(Stroke::new(
+                    if active { 1.5_f32 } else { 1.0_f32 },
+                    if active { ACCENT_CYAN } else { BORDER_SUBTLE },
+                ))
+                .corner_radius(CornerRadius::same(7));
+                if ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.sidebar_tab = tab;
+                }
+            }
+        });
+    }
+
+    fn render_reasoning_controls(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        match self.reasoning_cap {
+            ReasoningCapability::ToggleAndEffort => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Think:").size(10.5).color(TEXT_MUTED));
+                    for (lbl, mode) in [
+                        ("Off", ReasoningMode::Off),
+                        ("Low", ReasoningMode::Low),
+                        ("Med", ReasoningMode::Medium),
+                        ("High", ReasoningMode::High),
+                    ] {
+                        let active = self.reasoning_mode == mode;
+                        let pill = egui::Button::new(
+                            RichText::new(lbl)
+                                .size(10.5)
+                                .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                        )
+                        .fill(if active { BG_INPUT } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { ACCENT_CYAN } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(pill)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.reasoning_mode = mode;
+                        }
+                    }
+                });
+            }
+            ReasoningCapability::EffortOnly => {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Effort:").size(10.5).color(TEXT_MUTED));
+                    for (lbl, mode) in [
+                        ("Low", ReasoningMode::Low),
+                        ("Med", ReasoningMode::Medium),
+                        ("High", ReasoningMode::High),
+                    ] {
+                        let active = self.reasoning_mode == mode;
+                        let pill = egui::Button::new(
+                            RichText::new(lbl)
+                                .size(10.5)
+                                .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                        )
+                        .fill(if active { BG_INPUT } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { ACCENT_CYAN } else { BORDER_SUBTLE },
+                        ))
+                        .corner_radius(CornerRadius::same(5));
+                        if ui
+                            .add(pill)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.reasoning_mode = mode;
+                        }
+                    }
+                });
+            }
+            ReasoningCapability::None => {
+                ui.label(RichText::new("Standard").size(10.5).color(TEXT_MUTED));
+            }
         }
     }
 }
@@ -1539,7 +1751,7 @@ impl eframe::App for MoeForAllApp {
                             RichText::new("MOE FOR ALL")
                                 .font(FontId::proportional(17.0))
                                 .strong()
-                                .color(Color32::WHITE),
+                                .color(TEXT_PRIMARY),
                         )
                         .wrap_mode(egui::TextWrapMode::Extend),
                     );
@@ -1557,13 +1769,14 @@ impl eframe::App for MoeForAllApp {
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(pill_text).size(12.0).color(Color32::WHITE),
+                                    RichText::new(pill_text).size(12.0).color(TEXT_PRIMARY),
                                 )
                                 .wrap_mode(egui::TextWrapMode::Extend),
                             );
                         });
 
                     if self.active_model.is_some() {
+                        ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
                         if ui
                             .add_enabled(
                                 !self.is_loading,
@@ -1571,12 +1784,13 @@ impl eframe::App for MoeForAllApp {
                                     RichText::new("Unload")
                                         .size(11.5)
                                         .strong()
-                                        .color(Color32::WHITE),
+                                        .color(TEXT_PRIMARY),
                                 )
-                                .fill(DANGER.linear_multiply(0.85))
+                                .fill(DANGER)
                                 .corner_radius(CornerRadius::same(8)),
                             )
                             .on_hover_text("Unload model and free all VRAM/RAM")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
                             self.trigger_unload();
@@ -1615,6 +1829,7 @@ impl eframe::App for MoeForAllApp {
                         .response
                         .interact(egui::Sense::click())
                         .on_hover_text(api_tip)
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .clicked()
                     {
                         self.sidebar_tab = SidebarTab::ApiSettings;
@@ -1635,6 +1850,7 @@ impl eframe::App for MoeForAllApp {
                             .fill(BG_CARD)
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(egui::Margin::symmetric(9, 4))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
@@ -1665,6 +1881,7 @@ impl eframe::App for MoeForAllApp {
                             .fill(BG_CARD)
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(egui::Margin::symmetric(8, 4))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add(
@@ -1674,14 +1891,15 @@ impl eframe::App for MoeForAllApp {
                                                 ram_used_gb, ram_total_gb
                                             ))
                                             .size(11.5)
-                                            .color(Color32::WHITE),
+                                            .color(TEXT_PRIMARY),
                                         )
                                         .wrap_mode(egui::TextWrapMode::Extend),
                                     );
                                     ui.add(
                                         egui::ProgressBar::new(ram_frac)
                                             .desired_width(48.0)
-                                            .desired_height(6.0),
+                                            .desired_height(6.0)
+                                            .fill(ACCENT_CYAN),
                                     );
                                 });
                             });
@@ -1701,6 +1919,7 @@ impl eframe::App for MoeForAllApp {
                                 .fill(BG_CARD)
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(egui::Margin::symmetric(8, 4))
+                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.add(
@@ -1710,7 +1929,7 @@ impl eframe::App for MoeForAllApp {
                                                     vram_used_gb, vram_total_gb
                                                 ))
                                                 .size(11.5)
-                                                .color(Color32::WHITE),
+                                                .color(TEXT_PRIMARY),
                                             )
                                             .wrap_mode(egui::TextWrapMode::Extend),
                                         );
@@ -1745,15 +1964,7 @@ impl eframe::App for MoeForAllApp {
                     .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::Library, "Library");
-                    ui.selectable_value(&mut self.sidebar_tab, SidebarTab::ModelHub, "Model Hub");
-                    ui.selectable_value(
-                        &mut self.sidebar_tab,
-                        SidebarTab::ApiSettings,
-                        "API & Settings",
-                    );
-                });
+                self.render_sidebar_tabs(ui);
                 ui.separator();
 
                 match self.sidebar_tab {
@@ -1763,9 +1974,113 @@ impl eframe::App for MoeForAllApp {
                 }
             });
 
+        // Bottom-Anchored Composer inside main chat pane
+        egui::TopBottomPanel::bottom("composer_panel")
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
+            .show(ctx, |ui| {
+                let avail_w = ui.available_width();
+                let col_w = avail_w.min(860.0);
+                let side_pad = ((avail_w - col_w) * 0.5).max(0.0);
+
+                ui.horizontal(|ui| {
+                    if side_pad > 0.0 {
+                        ui.add_space(side_pad);
+                    }
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        egui::Frame::new()
+                            .fill(BG_PANEL)
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::same(10))
+                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                            .show(ui, |ui| {
+                                let composer_id = ui.make_persistent_id("chat_composer");
+                                let mut send_now = !self.is_generating
+                                    && !self.is_loading
+                                    && ctx.memory(|m| m.has_focus(composer_id))
+                                    && ctx.input_mut(|i| {
+                                        i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                    });
+
+                                ui.horizontal(|ui| {
+                                    let controls_w = match self.reasoning_cap {
+                                        ReasoningCapability::ToggleAndEffort => 210.0,
+                                        ReasoningCapability::EffortOnly => 176.0,
+                                        ReasoningCapability::None => 112.0,
+                                    };
+                                    let input_w = (ui.available_width() - controls_w).max(200.0);
+                                    ui.add_sized(
+                                        [input_w, 72.0],
+                                        egui::TextEdit::multiline(&mut self.composer)
+                                            .id(composer_id)
+                                            .hint_text(
+                                                "Message model... (Enter to send, Shift+Enter for newline)",
+                                            ),
+                                    );
+
+                                    ui.vertical(|ui| {
+                                        if self.is_generating {
+                                            if ui
+                                                .add_sized(
+                                                    [96.0, 34.0],
+                                                    egui::Button::new(
+                                                        RichText::new("Stop")
+                                                            .strong()
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .fill(DANGER)
+                                                    .corner_radius(CornerRadius::same(8)),
+                                                )
+                                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                .clicked()
+                                            {
+                                                self.backend.cancel_generation();
+                                                self.status_text =
+                                                    "Stopping generation...".to_string();
+                                            }
+                                        } else if ui
+                                            .add_enabled(
+                                                !self.is_loading
+                                                    && !self.composer.trim().is_empty(),
+                                                egui::Button::new(
+                                                    RichText::new("Send")
+                                                        .strong()
+                                                        .color(BG_CANVAS),
+                                                )
+                                                .fill(SUCCESS)
+                                                .corner_radius(CornerRadius::same(8))
+                                                .min_size(egui::vec2(96.0, 34.0)),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            send_now = true;
+                                        }
+
+                                        ui.add_space(4.0);
+                                        self.render_reasoning_controls(ui);
+                                    });
+                                });
+
+                                if send_now {
+                                    self.trigger_send();
+                                }
+                            });
+                    });
+                });
+            });
+
         // Main Chat Canvas
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_CANVAS).inner_margin(egui::Margin::same(16)))
+            .frame(
+                egui::Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(egui::Margin::symmetric(16, 12)),
+            )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     if self.is_loading || self.is_generating {
@@ -1836,212 +2151,334 @@ impl eframe::App for MoeForAllApp {
                 });
                 ui.add_space(6.0);
 
-                let composer_height = 104.0;
-                let chat_height = (ui.available_height() - composer_height - 12.0).max(160.0);
                 let mut regen_requested = false;
                 let mut continue_requested = false;
                 let mut preview_html: Option<String> = None;
+                let mut starter_clicked: Option<&'static str> = None;
                 let msg_count = self.messages.len();
 
-                egui::ScrollArea::vertical()
-                    .id_salt("chat_scroll")
-                    .max_height(chat_height)
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        if self.messages.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(80.0);
-                                ui.label(
-                                    RichText::new("MOE FOR ALL")
-                                        .size(26.0)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                );
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(
-                                        "Load a local GGUF model or pull one from Model Hub.",
-                                    )
-                                    .size(13.5)
-                                    .color(TEXT_MUTED),
-                                );
-                            });
-                        }
+                if self.messages.is_empty() {
+                    let avail_h = ui.available_height();
+                    let hero_h = 188.0;
+                    let top_pad = ((avail_h - hero_h) * 0.45).max(20.0);
 
-                        for (msg_idx, msg) in self.messages.iter().enumerate() {
-                            let is_user = msg.role == "user";
-                            let is_last_assistant = !is_user && msg_idx + 1 == msg_count;
-                            let card_fill = if is_user {
-                                Color32::from_rgb(0x17, 0x25, 0x54)
-                            } else {
-                                BG_CARD
-                            };
-                            let role_label = if is_user { "You" } else { "Assistant" };
-                            egui::Frame::new()
-                                .fill(card_fill)
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::same(12))
-                                .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(role_label)
-                                                .strong()
-                                                .size(12.0)
-                                                .color(if is_user {
-                                                    Color32::LIGHT_BLUE
-                                                } else {
-                                                    ACCENT
-                                                }),
-                                        );
-                                        if !is_user {
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    let can_act = !self.is_generating
-                                                        && !self.is_loading
-                                                        && self.active_model.is_some();
-                                                    if is_last_assistant {
-                                                        if ui
-                                                            .add_enabled(
-                                                                can_act,
-                                                                egui::Button::new("Continue").small(),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            continue_requested = true;
-                                                        }
-                                                        if ui
-                                                            .add_enabled(
-                                                                can_act,
-                                                                egui::Button::new("Regenerate")
-                                                                    .small(),
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            regen_requested = true;
-                                                        }
-                                                    }
-                                                    if ui.small_button("Copy").clicked() {
-                                                        ui.ctx().copy_text(msg.content.clone());
-                                                        self.copied_flash_until = Some(
-                                                            Instant::now()
-                                                                + std::time::Duration::from_secs(2),
-                                                        );
-                                                    }
-                                                },
-                                            );
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(top_pad);
+                        ui.label(
+                            RichText::new("MOE FOR ALL")
+                                .size(30.0)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Pure-Rust & Turbo MoE Inference • Local OpenAI & Ollama API",
+                            )
+                            .size(14.5)
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(22.0);
+
+                        let chips_w = ui.available_width().min(760.0);
+                        ui.allocate_ui(egui::vec2(chips_w, 56.0), |ui| {
+                            ui.columns(STARTER_PROMPTS.len(), |cols| {
+                                for (idx, prompt) in STARTER_PROMPTS.iter().enumerate() {
+                                    cols[idx].vertical_centered(|ui| {
+                                        let chip = egui::Button::new(
+                                            RichText::new(*prompt)
+                                                .size(12.5)
+                                                .color(TEXT_PRIMARY),
+                                        )
+                                        .fill(BG_CARD)
+                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .min_size(egui::vec2(
+                                            (ui.available_width() - 4.0).max(160.0),
+                                            44.0,
+                                        ));
+                                        if ui
+                                            .add(chip)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            starter_clicked = Some(*prompt);
                                         }
                                     });
-                                    ui.add_space(4.0);
-                                    for (seg_idx, seg) in
-                                        split_message_segments(&msg.content).into_iter().enumerate()
-                                    {
-                                        match seg {
-                                            MessageSegment::Text(txt) => {
-                                                ui.label(RichText::new(txt).size(14.0));
-                                            }
-                                            MessageSegment::Think { content, closed } => {
-                                                let header = if closed {
-                                                    "Thinking..."
-                                                } else {
-                                                    "Thinking (streaming)..."
-                                                };
-                                                egui::CollapsingHeader::new(
-                                                    RichText::new(header)
-                                                        .size(12.0)
-                                                        .italics()
-                                                        .color(TEXT_MUTED),
-                                                )
-                                                .id_salt(("think_block", msg_idx, seg_idx))
-                                                .default_open(false)
-                                                .show(ui, |ui| {
-                                                    egui::Frame::new()
-                                                        .fill(BG_CODE)
-                                                        .corner_radius(CornerRadius::same(6))
-                                                        .inner_margin(egui::Margin::same(8))
-                                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                        .show(ui, |ui| {
-                                                            ui.set_width(ui.available_width());
-                                                            ui.label(
-                                                                RichText::new(content)
-                                                                    .size(12.5)
-                                                                    .color(TEXT_MUTED),
-                                                            );
-                                                        });
+                                }
+                            });
+                        });
+                    });
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("chat_scroll")
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            let avail_w = ui.available_width();
+                            let col_w = avail_w.min(860.0);
+                            let side_pad = ((avail_w - col_w) * 0.5).max(0.0);
+
+                            ui.horizontal(|ui| {
+                                if side_pad > 0.0 {
+                                    ui.add_space(side_pad);
+                                }
+                                ui.vertical(|ui| {
+                                    ui.set_width(col_w);
+                                    for (msg_idx, msg) in self.messages.iter().enumerate() {
+                                        let is_user = msg.role == "user";
+                                        let is_last_assistant =
+                                            !is_user && msg_idx + 1 == msg_count;
+                                        let card_fill = if is_user {
+                                            BG_USER_BUBBLE
+                                        } else {
+                                            BG_CARD
+                                        };
+                                        let card_stroke = if is_user {
+                                            Stroke::new(1.0_f32, ACCENT.linear_multiply(0.5))
+                                        } else {
+                                            Stroke::new(1.0_f32, BORDER_SUBTLE)
+                                        };
+                                        let role_label = if is_user { "You" } else { "Assistant" };
+                                        egui::Frame::new()
+                                            .fill(card_fill)
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(egui::Margin::same(14))
+                                            .stroke(card_stroke)
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(role_label)
+                                                            .strong()
+                                                            .size(12.5)
+                                                            .color(if is_user {
+                                                                ACCENT_CYAN
+                                                            } else {
+                                                                SUCCESS
+                                                            }),
+                                                    );
+                                                    if !is_user {
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.spacing_mut().button_padding =
+                                                                    egui::vec2(8.0, 3.0);
+                                                                let can_act = !self.is_generating
+                                                                    && !self.is_loading
+                                                                    && self.active_model.is_some();
+                                                                if is_last_assistant {
+                                                                    if ui
+                                                                        .add_enabled(
+                                                                            can_act,
+                                                                            egui::Button::new(
+                                                                                "Continue",
+                                                                            )
+                                                                            .small(),
+                                                                        )
+                                                                        .on_hover_cursor(
+                                                                            egui::CursorIcon::PointingHand,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        continue_requested = true;
+                                                                    }
+                                                                    if ui
+                                                                        .add_enabled(
+                                                                            can_act,
+                                                                            egui::Button::new(
+                                                                                "Regenerate",
+                                                                            )
+                                                                            .small(),
+                                                                        )
+                                                                        .on_hover_cursor(
+                                                                            egui::CursorIcon::PointingHand,
+                                                                        )
+                                                                        .clicked()
+                                                                    {
+                                                                        regen_requested = true;
+                                                                    }
+                                                                }
+                                                                if ui
+                                                                    .small_button("Copy")
+                                                                    .on_hover_cursor(
+                                                                        egui::CursorIcon::PointingHand,
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    ui.ctx().copy_text(
+                                                                        msg.content.clone(),
+                                                                    );
+                                                                    self.copied_flash_until = Some(
+                                                                        Instant::now()
+                                                                            + std::time::Duration::from_secs(2),
+                                                                    );
+                                                                }
+                                                            },
+                                                        );
+                                                    }
                                                 });
                                                 ui.add_space(4.0);
-                                            }
-                                            MessageSegment::Code { lang, code } => {
-                                                egui::Frame::new()
-                                                    .fill(BG_CODE)
-                                                    .corner_radius(CornerRadius::same(8))
-                                                    .inner_margin(egui::Margin::same(10))
-                                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                                                    .show(ui, |ui| {
-                                                        ui.set_width(ui.available_width());
-                                                        ui.horizontal(|ui| {
-                                                            let tag = if lang.is_empty() {
-                                                                "code"
-                                                            } else {
-                                                                lang
-                                                            };
+                                                for (seg_idx, seg) in
+                                                    split_message_segments(&msg.content)
+                                                        .into_iter()
+                                                        .enumerate()
+                                                {
+                                                    match seg {
+                                                        MessageSegment::Text(txt) => {
                                                             ui.label(
-                                                                RichText::new(tag)
-                                                                    .size(11.5)
+                                                                RichText::new(txt)
+                                                                    .size(14.5)
+                                                                    .color(TEXT_PRIMARY),
+                                                            );
+                                                        }
+                                                        MessageSegment::Think {
+                                                            content,
+                                                            closed,
+                                                        } => {
+                                                            let header = if closed {
+                                                                "Thinking..."
+                                                            } else {
+                                                                "Thinking (streaming)..."
+                                                            };
+                                                            egui::CollapsingHeader::new(
+                                                                RichText::new(header)
+                                                                    .size(12.0)
+                                                                    .italics()
                                                                     .color(TEXT_MUTED),
-                                                            );
-                                                            ui.with_layout(
-                                                                egui::Layout::right_to_left(
-                                                                    egui::Align::Center,
-                                                                ),
-                                                                |ui| {
-                                                                    if ui.small_button("Copy").clicked()
-                                                                    {
-                                                                        ui.ctx().copy_text(
-                                                                            code.to_string(),
+                                                            )
+                                                            .id_salt((
+                                                                "think_block",
+                                                                msg_idx,
+                                                                seg_idx,
+                                                            ))
+                                                            .default_open(false)
+                                                            .show(ui, |ui| {
+                                                                egui::Frame::new()
+                                                                    .fill(BG_CODE)
+                                                                    .corner_radius(
+                                                                        CornerRadius::same(6),
+                                                                    )
+                                                                    .inner_margin(
+                                                                        egui::Margin::same(8),
+                                                                    )
+                                                                    .stroke(Stroke::new(
+                                                                        1.0_f32,
+                                                                        BORDER_SUBTLE,
+                                                                    ))
+                                                                    .show(ui, |ui| {
+                                                                        ui.set_width(
+                                                                            ui.available_width(),
                                                                         );
-                                                                        self.copied_flash_until = Some(
-                                                                            Instant::now()
-                                                                                + std::time::Duration::from_secs(2),
+                                                                        ui.label(
+                                                                            RichText::new(content)
+                                                                                .size(12.5)
+                                                                                .color(TEXT_MUTED),
                                                                         );
-                                                                    }
-                                                                    if (lang
-                                                                        .eq_ignore_ascii_case("html")
-                                                                        || lang
-                                                                            .eq_ignore_ascii_case("htm"))
-                                                                        && ui
-                                                                            .small_button(
-                                                                                "Preview HTML",
-                                                                            )
-                                                                            .clicked()
-                                                                    {
-                                                                        preview_html =
-                                                                            Some(code.to_string());
-                                                                    }
-                                                                },
-                                                            );
-                                                        });
-                                                        ui.add_space(4.0);
-                                                        ui.label(
-                                                            RichText::new(code)
-                                                                .monospace()
-                                                                .size(13.0)
-                                                                .color(Color32::from_rgb(
-                                                                    0xE5, 0xE7, 0xEB,
-                                                                )),
-                                                        );
-                                                    });
-                                                ui.add_space(4.0);
-                                            }
-                                        }
+                                                                    });
+                                                            });
+                                                            ui.add_space(4.0);
+                                                        }
+                                                        MessageSegment::Code { lang, code } => {
+                                                            egui::Frame::new()
+                                                                .fill(BG_CODE)
+                                                                .corner_radius(CornerRadius::same(
+                                                                    8,
+                                                                ))
+                                                                .inner_margin(egui::Margin::same(
+                                                                    10,
+                                                                ))
+                                                                .stroke(Stroke::new(
+                                                                    1.0_f32,
+                                                                    BORDER_SUBTLE,
+                                                                ))
+                                                                .show(ui, |ui| {
+                                                                    ui.set_width(
+                                                                        ui.available_width(),
+                                                                    );
+                                                                    ui.horizontal(|ui| {
+                                                                        let tag =
+                                                                            if lang.is_empty() {
+                                                                                "code"
+                                                                            } else {
+                                                                                lang
+                                                                            };
+                                                                        ui.label(
+                                                                            RichText::new(tag)
+                                                                                .size(11.5)
+                                                                                .color(TEXT_MUTED),
+                                                                        );
+                                                                        ui.with_layout(
+                                                                            egui::Layout::right_to_left(
+                                                                                egui::Align::Center,
+                                                                            ),
+                                                                            |ui| {
+                                                                                ui.spacing_mut().button_padding = egui::vec2(8.0, 3.0);
+                                                                                if ui
+                                                                                    .small_button(
+                                                                                        "Copy",
+                                                                                    )
+                                                                                    .on_hover_cursor(
+                                                                                        egui::CursorIcon::PointingHand,
+                                                                                    )
+                                                                                    .clicked()
+                                                                                {
+                                                                                    ui.ctx()
+                                                                                        .copy_text(
+                                                                                            code.to_string(),
+                                                                                        );
+                                                                                    self.copied_flash_until = Some(
+                                                                                        Instant::now()
+                                                                                            + std::time::Duration::from_secs(2),
+                                                                                    );
+                                                                                }
+                                                                                if (lang.eq_ignore_ascii_case("html")
+                                                                                    || lang.eq_ignore_ascii_case("htm"))
+                                                                                    && ui
+                                                                                        .small_button(
+                                                                                            "Preview HTML",
+                                                                                        )
+                                                                                        .on_hover_cursor(
+                                                                                            egui::CursorIcon::PointingHand,
+                                                                                        )
+                                                                                        .clicked()
+                                                                                {
+                                                                                    preview_html = Some(code.to_string());
+                                                                                }
+                                                                            },
+                                                                        );
+                                                                    });
+                                                                    ui.add_space(4.0);
+                                                                    ui.label(
+                                                                        RichText::new(code)
+                                                                            .monospace()
+                                                                            .size(13.0)
+                                                                            .color(TEXT_PRIMARY),
+                                                                    );
+                                                                });
+                                                            ui.add_space(4.0);
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                        ui.add_space(8.0);
                                     }
                                 });
-                            ui.add_space(8.0);
-                        }
-                    });
+                            });
+                        });
+                }
+
+                if let Some(prompt) = starter_clicked {
+                    self.composer = prompt.to_string();
+                    if self.active_model.is_some() && !self.is_generating && !self.is_loading {
+                        self.trigger_send();
+                    } else if self.active_model.is_none() {
+                        self.status_text =
+                            "Prompt loaded — select & load a model from Library to send."
+                                .to_string();
+                    }
+                }
 
                 if let Some(html) = preview_html {
                     match preview_html_in_browser(&html) {
@@ -2058,148 +2495,58 @@ impl eframe::App for MoeForAllApp {
                 } else if continue_requested {
                     self.trigger_continue();
                 }
-
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .fill(BG_PANEL)
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(10))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .show(ui, |ui| {
-                        let composer_id = ui.make_persistent_id("chat_composer");
-                        let mut send_now = !self.is_generating
-                            && !self.is_loading
-                            && ctx.memory(|m| m.has_focus(composer_id))
-                            && ctx.input_mut(|i| {
-                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                            });
-
-                        ui.horizontal(|ui| {
-                            let controls_w = match self.reasoning_cap {
-                                ReasoningCapability::ToggleAndEffort => 182.0,
-                                ReasoningCapability::EffortOnly => 150.0,
-                                ReasoningCapability::None => 108.0,
-                            };
-                            let input_w = (ui.available_width() - controls_w).max(200.0);
-                            ui.add_sized(
-                                [input_w, 72.0],
-                                egui::TextEdit::multiline(&mut self.composer)
-                                    .id(composer_id)
-                                    .hint_text("Message model... (Enter to send, Shift+Enter for newline)"),
-                            );
-
-                            ui.vertical(|ui| {
-                                if self.is_generating {
-                                    if ui
-                                        .add_sized(
-                                            [92.0, 34.0],
-                                            egui::Button::new(
-                                                RichText::new("Stop")
-                                                    .strong()
-                                                    .color(Color32::WHITE),
-                                            )
-                                            .fill(DANGER),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.backend.cancel_generation();
-                                        self.status_text = "Stopping generation...".to_string();
-                                    }
-                                } else if ui
-                                    .add_enabled(
-                                        !self.is_loading && !self.composer.trim().is_empty(),
-                                        egui::Button::new(
-                                            RichText::new("Send")
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(ACCENT)
-                                        .min_size(egui::vec2(92.0, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    send_now = true;
-                                }
-
-                                ui.add_space(4.0);
-                                match self.reasoning_cap {
-                                    ReasoningCapability::ToggleAndEffort => {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("Think:")
-                                                    .size(10.5)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                            for (lbl, mode) in [
-                                                ("Off", ReasoningMode::Off),
-                                                ("Low", ReasoningMode::Low),
-                                                ("Med", ReasoningMode::Medium),
-                                                ("High", ReasoningMode::High),
-                                            ] {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.reasoning_mode == mode,
-                                                        RichText::new(lbl).size(10.5),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.reasoning_mode = mode;
-                                                }
-                                            }
-                                        });
-                                    }
-                                    ReasoningCapability::EffortOnly => {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new("Effort:")
-                                                    .size(10.5)
-                                                    .color(TEXT_MUTED),
-                                            );
-                                            for (lbl, mode) in [
-                                                ("Low", ReasoningMode::Low),
-                                                ("Med", ReasoningMode::Medium),
-                                                ("High", ReasoningMode::High),
-                                            ] {
-                                                if ui
-                                                    .selectable_label(
-                                                        self.reasoning_mode == mode,
-                                                        RichText::new(lbl).size(10.5),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.reasoning_mode = mode;
-                                                }
-                                            }
-                                        });
-                                    }
-                                    ReasoningCapability::None => {
-                                        ui.label(
-                                            RichText::new("Standard").size(10.5).color(TEXT_MUTED),
-                                        );
-                                    }
-                                }
-                            });
-                        });
-
-                        if send_now {
-                            self.trigger_send();
-                        }
-                    });
             });
     }
 }
 
 fn configure_fallback_fonts(ctx: &egui::Context) {
-    let fonts = build_windows_fallback_fonts(&[
-        ("win_segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
-        ("win_msyh", r"C:\Windows\Fonts\msyh.ttc"),
-    ]);
+    let fonts = build_windows_fonts(
+        Some(("win_segoe_ui", r"C:\Windows\Fonts\segoeui.ttf")),
+        Some(("win_consolas", r"C:\Windows\Fonts\consola.ttf")),
+        &[
+            ("win_segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+            ("win_msyh", r"C:\Windows\Fonts\msyh.ttc"),
+        ],
+    );
     ctx.set_fonts(fonts);
 }
 
+#[cfg(test)]
 fn build_windows_fallback_fonts(candidates: &[(&str, &str)]) -> egui::FontDefinitions {
+    build_windows_fonts(None, None, candidates)
+}
+
+fn build_windows_fonts(
+    primary_proportional: Option<(&str, &str)>,
+    primary_monospace: Option<(&str, &str)>,
+    fallbacks: &[(&str, &str)],
+) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
-    for (name, path) in candidates {
+    if let Some((name, path)) = primary_proportional {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, name.to_string());
+        }
+    }
+    if let Some((name, path)) = primary_monospace {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(name.to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .insert(0, name.to_string());
+        }
+    }
+    for (name, path) in fallbacks {
         if let Ok(bytes) = std::fs::read(path) {
             fonts
                 .font_data
@@ -2220,16 +2567,35 @@ fn build_windows_fallback_fonts(candidates: &[(&str, &str)]) -> egui::FontDefini
 }
 
 fn apply_strata_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 7.0);
+    style
+        .text_styles
+        .insert(egui::TextStyle::Body, FontId::proportional(14.5));
+
     let mut visuals = egui::Visuals::dark();
+    visuals.override_text_color = Some(TEXT_PRIMARY);
     visuals.window_fill = BG_CANVAS;
     visuals.panel_fill = BG_PANEL;
-    visuals.extreme_bg_color = BG_CODE;
+    visuals.extreme_bg_color = BG_INPUT;
+    visuals.faint_bg_color = BG_CARD;
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.inactive.bg_fill = BG_CARD;
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x2A, 0x35, 0x46);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.inactive.bg_fill = BG_INPUT;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(49, 59, 82);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_HOVER);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
     visuals.widgets.active.bg_fill = ACCENT;
-    visuals.selection.bg_fill = ACCENT;
-    ctx.set_visuals(visuals);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+    visuals.selection.bg_fill = ACCENT.linear_multiply(0.35);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT_CYAN);
+    style.visuals = visuals;
+    ctx.set_style(style);
 }
 
 fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -2544,6 +2910,34 @@ mod tests {
                 .contains(&"win_msyh".to_string()));
             assert!(fonts.families[&egui::FontFamily::Monospace]
                 .contains(&"win_msyh".to_string()));
+        }
+    }
+
+    #[test]
+    fn windows_primary_fonts_prepend_segoe_ui_and_consolas() {
+        let fonts = build_windows_fonts(
+            Some(("win_segoe_ui", r"C:\Windows\Fonts\segoeui.ttf")),
+            Some(("win_consolas", r"C:\Windows\Fonts\consola.ttf")),
+            &[
+                ("win_segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+                ("win_msyh", r"C:\Windows\Fonts\msyh.ttc"),
+            ],
+        );
+        if std::path::Path::new(r"C:\Windows\Fonts\segoeui.ttf").is_file() {
+            assert_eq!(
+                fonts.families[&egui::FontFamily::Proportional]
+                    .first()
+                    .map(String::as_str),
+                Some("win_segoe_ui")
+            );
+        }
+        if std::path::Path::new(r"C:\Windows\Fonts\consola.ttf").is_file() {
+            assert_eq!(
+                fonts.families[&egui::FontFamily::Monospace]
+                    .first()
+                    .map(String::as_str),
+                Some("win_consolas")
+            );
         }
     }
 }

@@ -7,7 +7,8 @@ use qwen4_engine::registry::HardwareProfile;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -338,20 +339,288 @@ impl Drop for HubWorker {
     }
 }
 
-fn run_curl_stdout(args: &[String]) -> Result<Vec<u8>, String> {
+const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
+    "huggingface.co",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+const ALLOWED_API_HOSTS: &[&str] = &[
+    "huggingface.co",
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// Validate a Hugging Face repo ID (`owner/repo`, `[A-Za-z0-9._-]+`, no `.`/`..`/`\`/`:`).
+pub fn validate_repo_id(repo_id: &str) -> Result<String, String> {
+    let clean = repo_id.trim();
+    let mut parts = clean.split('/');
+    let (Some(owner), Some(repo), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("Enter a Hugging Face repo ID like 'owner/model-GGUF'".to_string());
+    };
+    for seg in [owner, repo] {
+        if seg.is_empty()
+            || seg == "."
+            || seg == ".."
+            || seg.contains("..")
+            || !seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            return Err(format!(
+                "Invalid repo ID '{}': must be 'owner/repo' using [A-Za-z0-9._-]",
+                clean
+            ));
+        }
+    }
+    Ok(format!("{}/{}", owner, repo))
+}
+
+/// Validate that `name` is a single normal path component with no traversal or separators.
+pub fn validate_single_filename(name: &str) -> Result<&str, String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', ':', '\0'])
+    {
+        return Err(format!("Unsafe filename '{}'", name));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(name),
+        _ => Err(format!("Filename '{}' is not a single normal component", name)),
+    }
+}
+
+fn validate_repo_rel_path(rel: &str) -> Result<&str, String> {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.ends_with('/')
+        || rel.contains(['\\', ':', '\0', '?', '#'])
+        || rel.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("Unsafe repo file path '{}'", rel));
+    }
+    for seg in rel.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.contains("..") {
+            return Err(format!("Unsafe repo file segment in '{}'", rel));
+        }
+    }
+    Ok(rel)
+}
+
+fn validate_https_url(url: &str, allowed_hosts: &[&str]) -> Result<(), String> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains invalid whitespace or control characters".to_string());
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(format!("Refusing non-HTTPS URL: {}", url));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err(format!("Invalid URL authority in {}", url));
+    }
+    let host = match authority.split_once(':') {
+        Some((h, port)) => {
+            if port.is_empty()
+                || !port.bytes().all(|b| b.is_ascii_digit())
+                || port.parse::<u16>().is_err()
+            {
+                return Err(format!("Invalid port in URL {}", url));
+            }
+            h
+        }
+        None => authority,
+    };
+    if !allowed_hosts
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
+        return Err(format!("Host '{}' is not in the allowlist", host));
+    }
+    Ok(())
+}
+
+/// Validate a model/runtime download URL (`https://` + allowlisted hosts).
+pub fn validate_download_url(url: &str) -> Result<(), String> {
+    validate_https_url(url, ALLOWED_DOWNLOAD_HOSTS)
+}
+
+/// Format an authorization header config line for `curl.exe --config -`.
+pub fn build_curl_auth_config(token: &str) -> Result<String, String> {
+    let tok = token.trim();
+    if tok.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+        return Err("HF token contains invalid control characters".to_string());
+    }
+    let escaped = tok.replace('\\', "\\\\").replace('"', "\\\"");
+    Ok(format!("header = \"Authorization: Bearer {}\"\n", escaped))
+}
+
+/// Validate a single ZIP archive entry path against Zip Slip traversal.
+pub fn validate_zip_entry_path(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains('\0') || name.contains(':') {
+        return Err(format!("Unsafe zip entry path '{}'", name));
+    }
+    if name.starts_with('/') || name.starts_with('\\') {
+        return Err(format!("Absolute zip entry path '{}'", name));
+    }
+    let mut has_normal = false;
+    for seg in name.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == "." || seg == ".." || seg.contains("..") {
+            return Err(format!("Path traversal in zip entry '{}'", name));
+        }
+        has_normal = true;
+    }
+    if !has_normal {
+        return Err(format!("Invalid zip entry path '{}'", name));
+    }
+    Ok(())
+}
+
+/// Validate all Central Directory entries in a ZIP reader against Zip Slip before extraction.
+pub fn validate_zip_reader<R: Read + Seek>(mut reader: R) -> Result<Vec<String>, String> {
+    let file_len = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|e| format!("failed to seek zip end: {}", e))?;
+    if file_len < 22 {
+        return Err("zip file is too short".to_string());
+    }
+    let tail_len = file_len.min(65_557) as usize;
+    reader
+        .seek(SeekFrom::Start(file_len - tail_len as u64))
+        .map_err(|e| format!("failed to seek zip EOCD: {}", e))?;
+    let mut tail = vec![0u8; tail_len];
+    reader
+        .read_exact(&mut tail)
+        .map_err(|e| format!("failed to read zip tail: {}", e))?;
+
+    let mut eocd_idx = None;
+    for i in (0..=tail.len().saturating_sub(22)).rev() {
+        if tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([tail[i + 20], tail[i + 21]]) as usize;
+            if i + 22 + comment_len == tail.len() {
+                eocd_idx = Some(i);
+                break;
+            }
+        }
+    }
+    let i = eocd_idx.ok_or_else(|| "invalid zip: EOCD record not found".to_string())?;
+    let disk_no = u16::from_le_bytes([tail[i + 4], tail[i + 5]]);
+    let cd_disk = u16::from_le_bytes([tail[i + 6], tail[i + 7]]);
+    let total_entries = u16::from_le_bytes([tail[i + 10], tail[i + 11]]);
+    let cd_size = u32::from_le_bytes(tail[i + 12..i + 16].try_into().unwrap()) as u64;
+    let cd_offset = u32::from_le_bytes(tail[i + 16..i + 20].try_into().unwrap()) as u64;
+
+    if disk_no != 0
+        || cd_disk != 0
+        || total_entries == 0xFFFF
+        || cd_size == 0xFFFF_FFFF
+        || cd_offset == 0xFFFF_FFFF
+    {
+        return Err("unsupported multi-disk or Zip64 archive".to_string());
+    }
+    if cd_size > 32 * 1024 * 1024 {
+        return Err("zip central directory exceeds 32 MiB limit".to_string());
+    }
+    let eocd_abs = file_len - tail.len() as u64 + i as u64;
+    if cd_offset.checked_add(cd_size).is_none_or(|end| end > eocd_abs) {
+        return Err("invalid zip central directory bounds".to_string());
+    }
+
+    reader
+        .seek(SeekFrom::Start(cd_offset))
+        .map_err(|e| format!("failed to seek zip central directory: {}", e))?;
+    let mut cd = vec![0u8; cd_size as usize];
+    reader
+        .read_exact(&mut cd)
+        .map_err(|e| format!("failed to read zip central directory: {}", e))?;
+
+    let mut names = Vec::with_capacity((total_entries as usize).min(4096));
+    let mut pos = 0usize;
+    for _ in 0..total_entries {
+        if pos + 46 > cd.len() || cd[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err("invalid zip central directory entry header".to_string());
+        }
+        let version_made_by_hi = cd[pos + 5];
+        let ext_attr = u32::from_le_bytes(cd[pos + 38..pos + 42].try_into().unwrap());
+        if (version_made_by_hi == 3 || version_made_by_hi == 19)
+            && ((ext_attr >> 16) & 0o170_000) == 0o120_000
+        {
+            return Err("refusing zip archive containing Unix symlink".to_string());
+        }
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let name_start = pos + 46;
+        let name_end = name_start
+            .checked_add(name_len)
+            .ok_or_else(|| "zip entry name length overflow".to_string())?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .ok_or_else(|| "zip entry length overflow".to_string())?;
+        if next_pos > cd.len() {
+            return Err("truncated zip central directory entry".to_string());
+        }
+        let name = std::str::from_utf8(&cd[name_start..name_end])
+            .map_err(|_| "zip entry filename is not valid UTF-8".to_string())?;
+        validate_zip_entry_path(name)?;
+        names.push(name.to_string());
+        pos = next_pos;
+    }
+    Ok(names)
+}
+
+fn validate_zip_file(zip_path: &Path) -> Result<(), String> {
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| format!("failed to open {}: {}", zip_path.display(), e))?;
+    validate_zip_reader(file).map(|_| ())
+}
+
+fn run_curl_stdout(
+    extra_args: &[&str],
+    url: &str,
+    hf_token: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    validate_https_url(url, ALLOWED_API_HOSTS)?;
+    let auth_cfg = match hf_token.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(tok) => Some(build_curl_auth_config(tok)?),
+        None => None,
+    };
+
     let mut cmd = Command::new("curl.exe");
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(["-sL", "--fail", "--proto", "=https", "--proto-redir", "=https"]);
+    cmd.args(extra_args);
+    if auth_cfg.is_some() {
+        cmd.args(["--config", "-"]);
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.arg("--").arg(url);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd
-        .output()
+
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("failed to execute curl.exe: {}", e))?;
+    if let Some(cfg) = auth_cfg {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting for curl.exe: {}", e))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("curl.exe failed ({}): {}", out.status, err.trim()));
@@ -401,6 +670,9 @@ pub fn parse_hf_models_json(raw: &[u8]) -> Result<Vec<HfModelCard>, String> {
         let Some(repo_id) = item.get("id").and_then(|v| v.as_str()) else {
             continue;
         };
+        let Ok(repo_id) = validate_repo_id(repo_id) else {
+            continue;
+        };
         let tags: Vec<String> = item
             .get("tags")
             .and_then(|v| v.as_array())
@@ -422,7 +694,7 @@ pub fn parse_hf_models_json(raw: &[u8]) -> Result<Vec<HfModelCard>, String> {
             || lower.contains("mixtral")
             || tags.iter().any(|t| t.eq_ignore_ascii_case("moe"));
         cards.push(HfModelCard {
-            repo_id: repo_id.to_string(),
+            repo_id,
             downloads: item.get("downloads").and_then(|v| v.as_u64()).unwrap_or(0),
             likes: item.get("likes").and_then(|v| v.as_u64()).unwrap_or(0),
             tags,
@@ -443,13 +715,7 @@ pub fn browse_hf_models(
     hf_token: Option<&str>,
 ) -> Result<Vec<HfModelCard>, String> {
     let url = build_hf_search_url(query, sort, gguf_only, limit);
-    let mut args = vec!["-sL".to_string(), "--fail".to_string()];
-    if let Some(tok) = hf_token.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        args.push("-H".to_string());
-        args.push(format!("Authorization: Bearer {}", tok));
-    }
-    args.push(url);
-    let raw = run_curl_stdout(&args)?;
+    let raw = run_curl_stdout(&[], &url, hf_token)?;
     parse_hf_models_json(&raw)
 }
 
@@ -555,29 +821,15 @@ pub fn list_hf_repo_ggufs(
     is_moe: bool,
     hf_token: Option<&str>,
 ) -> Result<Vec<HfQuantOption>, String> {
-    let clean_repo = repo_id.trim().trim_matches('/');
-    if !clean_repo.contains('/') {
-        return Err("Enter a Hugging Face repo ID like 'owner/model-GGUF'".to_string());
-    }
-
-    let auth_header = hf_token
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|tok| format!("Authorization: Bearer {}", tok));
+    let clean_repo = validate_repo_id(repo_id)?;
 
     // Prefer recursive tree API so sharded GGUFs in subdirectories (e.g. Q4_K_M/model-00001-of-00002.gguf) appear with sizes.
     let tree_url = format!(
         "https://huggingface.co/api/models/{}/tree/main?recursive=true",
         clean_repo
     );
-    let mut tree_args = vec!["-sL".to_string(), "--fail".to_string()];
-    if let Some(ref h) = auth_header {
-        tree_args.push("-H".to_string());
-        tree_args.push(h.clone());
-    }
-    tree_args.push(tree_url);
 
-    if let Ok(raw_tree) = run_curl_stdout(&tree_args) {
+    if let Ok(raw_tree) = run_curl_stdout(&[], &tree_url, hf_token) {
         if let Ok(Value::Array(items)) = serde_json::from_slice::<Value>(&raw_tree) {
             let mut files = Vec::new();
             for item in items {
@@ -603,20 +855,13 @@ pub fn list_hf_repo_ggufs(
                     .unwrap_or(0);
                 files.push((path.to_string(), size));
             }
-            return Ok(group_repo_gguf_entries(clean_repo, &files, is_moe));
+            return Ok(group_repo_gguf_entries(&clean_repo, &files, is_moe));
         }
     }
 
     // Fallback to model blobs endpoint
     let model_url = format!("https://huggingface.co/api/models/{}?blobs=true", clean_repo);
-    let mut model_args = vec!["-sL".to_string(), "--fail".to_string()];
-    if let Some(ref h) = auth_header {
-        model_args.push("-H".to_string());
-        model_args.push(h.clone());
-    }
-    model_args.push(model_url);
-
-    let raw = run_curl_stdout(&model_args)?;
+    let raw = run_curl_stdout(&[], &model_url, hf_token)?;
     let val: Value =
         serde_json::from_slice(&raw).map_err(|e| format!("invalid HF repo JSON: {}", e))?;
     let siblings = val
@@ -639,7 +884,7 @@ pub fn list_hf_repo_ggufs(
             .unwrap_or(0);
         files.push((name.to_string(), size));
     }
-    Ok(group_repo_gguf_entries(clean_repo, &files, is_moe))
+    Ok(group_repo_gguf_entries(&clean_repo, &files, is_moe))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -654,19 +899,34 @@ fn download_resumable_file(
     tx: &Sender<HubEvent>,
     ctx: &egui::Context,
 ) -> Result<u64, String> {
+    validate_download_url(url)?;
+    let auth_cfg = match hf_token.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(tok) => Some(build_curl_auth_config(tok)?),
+        None => None,
+    };
+
     let mut cmd = Command::new("curl.exe");
-    cmd.arg("-L")
-        .arg("-C")
-        .arg("-")
-        .arg("--fail")
-        .arg("-sS");
-    if let Some(tok) = hf_token.map(|s| s.trim()).filter(|s| !s.is_empty()) {
-        cmd.arg("-H").arg(format!("Authorization: Bearer {}", tok));
+    cmd.args([
+        "-L",
+        "-C",
+        "-",
+        "--fail",
+        "-sS",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+    ]);
+    if auth_cfg.is_some() {
+        cmd.args(["--config", "-"]);
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
     }
     cmd.arg("-o")
         .arg(dest)
+        .arg("--")
         .arg(url)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     #[cfg(windows)]
@@ -678,6 +938,11 @@ fn download_resumable_file(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to launch curl.exe: {}", e))?;
+    if let Some(cfg) = auth_cfg {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(cfg.as_bytes());
+        }
+    }
     let initial_cur = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     let t_start = Instant::now();
 
@@ -730,21 +995,25 @@ fn download_hf_group(
     tx: &Sender<HubEvent>,
     ctx: &egui::Context,
 ) -> Result<PathBuf, String> {
-    let slug = group.repo_id.replace('/', "--");
+    let clean_repo = validate_repo_id(&group.repo_id)?;
+    let slug = clean_repo.replace('/', "--");
+    validate_single_filename(&slug)?;
     let target_dir = models_root.join(slug);
     std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("failed to create {}: {}", target_dir.display(), e))?;
 
     let mut prior_bytes = 0u64;
     for (idx, rel) in group.files.iter().enumerate() {
+        validate_repo_rel_path(rel)?;
         let file_name = Path::new(rel)
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("model.gguf");
+            .ok_or_else(|| format!("Invalid model filename in '{}'", rel))?;
+        validate_single_filename(file_name)?;
         let dest = target_dir.join(file_name);
         let url = format!(
             "https://huggingface.co/{}/resolve/main/{}",
-            group.repo_id, rel
+            clean_repo, rel
         );
         let lbl = format!("{} [{}/{}]", group.label, idx + 1, group.files.len());
         let got = download_resumable_file(
@@ -775,13 +1044,11 @@ fn auto_fetch_turbo_runtime(
     };
 
     emit_status("Querying latest llama.cpp release...");
-    let raw = run_curl_stdout(&[
-        "-sL".to_string(),
-        "--fail".to_string(),
-        "-H".to_string(),
-        "User-Agent: MoE-For-All".to_string(),
-        "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest".to_string(),
-    ])?;
+    let raw = run_curl_stdout(
+        &["-H", "User-Agent: MoE-For-All"],
+        "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
+        None,
+    )?;
     let val: Value =
         serde_json::from_slice(&raw).map_err(|e| format!("invalid GitHub release JSON: {}", e))?;
     let assets = val
@@ -842,6 +1109,8 @@ fn auto_fetch_turbo_runtime(
     let mut prior = 0u64;
 
     for (name, url, _) in urls {
+        validate_single_filename(&name)?;
+        validate_download_url(&url)?;
         emit_status(&format!("Downloading {}...", name));
         let zip_path = install_dir.join(&name);
         let got = download_resumable_file(
@@ -856,6 +1125,9 @@ fn auto_fetch_turbo_runtime(
             ctx,
         )?;
         prior += got;
+
+        emit_status(&format!("Validating {}...", name));
+        validate_zip_file(&zip_path)?;
 
         emit_status(&format!("Extracting {}...", name));
         let ps_cmd = format!(
@@ -981,5 +1253,84 @@ mod tests {
         );
         assert_eq!(iq3.total_bytes, 28_700_000_000);
         assert!(iq3.label.contains("2 shards"));
+    }
+
+    #[test]
+    fn validates_repo_id_filenames_urls_tokens_and_zip_slip() {
+        assert_eq!(
+            validate_repo_id("unsloth/Qwen4-35B-A3B-GGUF").unwrap(),
+            "unsloth/Qwen4-35B-A3B-GGUF"
+        );
+        assert!(validate_repo_id("../etc/passwd").is_err());
+        assert!(validate_repo_id("owner/..").is_err());
+        assert!(validate_repo_id("owner/.").is_err());
+        assert!(validate_repo_id("owner\\repo").is_err());
+        assert!(validate_repo_id("owner/repo:bad").is_err());
+        assert!(validate_repo_id("owner/repo/extra").is_err());
+
+        assert!(validate_single_filename("model-00001-of-00002.gguf").is_ok());
+        assert!(validate_single_filename("../evil.gguf").is_err());
+        assert!(validate_single_filename("sub/file.gguf").is_err());
+        assert!(validate_single_filename("C:evil.gguf").is_err());
+        assert!(validate_single_filename("..").is_err());
+
+        assert!(validate_download_url("https://huggingface.co/owner/repo/resolve/main/a.gguf").is_ok());
+        assert!(validate_download_url("https://github.com/ggml-org/llama.cpp/releases/download/b1/a.zip").is_ok());
+        assert!(validate_download_url("https://objects.githubusercontent.com/abc").is_ok());
+        assert!(validate_download_url("https://release-assets.githubusercontent.com/abc").is_ok());
+        assert!(validate_download_url("http://huggingface.co/owner/repo").is_err());
+        assert!(validate_download_url("https://evil.com/a.zip").is_err());
+        assert!(validate_download_url("https://huggingface.co@evil.com/a.zip").is_err());
+        assert!(validate_download_url("https://huggingface.co.evil.com/a.zip").is_err());
+
+        assert_eq!(
+            build_curl_auth_config("hf_abc123").unwrap(),
+            "header = \"Authorization: Bearer hf_abc123\"\n"
+        );
+        assert!(build_curl_auth_config("hf_bad\nheader = x").is_err());
+
+        assert!(validate_zip_entry_path("bin/llama-server.exe").is_ok());
+        assert!(validate_zip_entry_path("../evil.exe").is_err());
+        assert!(validate_zip_entry_path("..\\evil.exe").is_err());
+        assert!(validate_zip_entry_path("C:\\evil.exe").is_err());
+        assert!(validate_zip_entry_path("/etc/passwd").is_err());
+
+        // Synthetic zip central directory with a Zip Slip entry "../evil.exe"
+        fn build_synthetic_zip(entry_name: &str) -> Vec<u8> {
+            let name_bytes = entry_name.as_bytes();
+            let cd_offset = 0u32;
+            let mut cd = Vec::new();
+            cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            cd.extend_from_slice(&[0u8; 24]);
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&[0u8; 12]);
+            cd.extend_from_slice(name_bytes);
+            let cd_size = cd.len() as u32;
+
+            let mut eocd = Vec::new();
+            eocd.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            eocd.extend_from_slice(&0u16.to_le_bytes());
+            eocd.extend_from_slice(&0u16.to_le_bytes());
+            eocd.extend_from_slice(&1u16.to_le_bytes());
+            eocd.extend_from_slice(&1u16.to_le_bytes());
+            eocd.extend_from_slice(&cd_size.to_le_bytes());
+            eocd.extend_from_slice(&cd_offset.to_le_bytes());
+            eocd.extend_from_slice(&0u16.to_le_bytes());
+
+            let mut out = cd;
+            out.extend_from_slice(&eocd);
+            out
+        }
+
+        let good_zip = build_synthetic_zip("llama-server.exe");
+        assert_eq!(
+            validate_zip_reader(std::io::Cursor::new(good_zip)).unwrap(),
+            vec!["llama-server.exe"]
+        );
+
+        let evil_zip = build_synthetic_zip("../../Windows/System32/evil.exe");
+        assert!(validate_zip_reader(std::io::Cursor::new(evil_zip)).is_err());
     }
 }

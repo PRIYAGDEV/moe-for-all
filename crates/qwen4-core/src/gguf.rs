@@ -128,6 +128,14 @@ impl GgufFile {
     }
 }
 
+const MAX_ARRAY_DEPTH: usize = 8;
+const MAX_TENSOR_DIMS: u32 = 8;
+const MAX_PREALLOC: usize = 4096;
+const MAX_STRING_LEN: usize = 16 * 1024 * 1024;
+const MAX_ARRAY_LEN: u64 = 1_000_000;
+const MAX_KV_COUNT: u64 = 1_000_000;
+const MAX_TENSOR_COUNT: u64 = 1_000_000;
+
 #[derive(Debug)]
 pub enum GgufError {
     TooShort,
@@ -136,6 +144,7 @@ pub enum GgufError {
     BadValueType(u32),
     BadUtf8,
     UnexpectedEof,
+    LimitExceeded(String),
     Io(io::Error),
 }
 
@@ -150,6 +159,7 @@ impl fmt::Display for GgufError {
             GgufError::BadValueType(t) => write!(f, "unknown metadata value type {}", t),
             GgufError::BadUtf8 => write!(f, "metadata string is not valid UTF-8"),
             GgufError::UnexpectedEof => write!(f, "unexpected end of file"),
+            GgufError::LimitExceeded(msg) => write!(f, "GGUF limit exceeded: {}", msg),
             GgufError::Io(e) => write!(f, "I/O error reading GGUF: {}", e),
         }
     }
@@ -242,13 +252,25 @@ impl<R: Read> Reader<R> {
 
     fn string(&mut self) -> Result<String, GgufError> {
         let len_u64 = self.u64()?;
-        let len = usize::try_from(len_u64).map_err(|_| GgufError::UnexpectedEof)?;
-        let mut buf = vec![0u8; len];
-        self.inner.read_exact(&mut buf)?;
+        let len = usize::try_from(len_u64)
+            .ok()
+            .filter(|&l| l <= MAX_STRING_LEN)
+            .ok_or_else(|| {
+                GgufError::LimitExceeded(format!(
+                    "GGUF string length {} exceeds max {}",
+                    len_u64, MAX_STRING_LEN
+                ))
+            })?;
+        let mut buf = Vec::with_capacity(len.min(MAX_PREALLOC));
+        let mut limited = (&mut self.inner).take(len as u64);
+        limited.read_to_end(&mut buf)?;
+        if buf.len() != len {
+            return Err(GgufError::UnexpectedEof);
+        }
         String::from_utf8(buf).map_err(|_| GgufError::BadUtf8)
     }
 
-    fn value(&mut self, ty: u32) -> Result<MetadataValue, GgufError> {
+    fn value(&mut self, ty: u32, depth: usize) -> Result<MetadataValue, GgufError> {
         Ok(match ty {
             0 => MetadataValue::UInt8(self.u8()?),
             1 => MetadataValue::Int8(self.i8()?),
@@ -260,12 +282,25 @@ impl<R: Read> Reader<R> {
             7 => MetadataValue::Bool(self.u8()? != 0),
             8 => MetadataValue::Str(self.string()?),
             9 => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    return Err(GgufError::LimitExceeded(format!(
+                        "GGUF array nesting depth {} exceeds max {}",
+                        depth + 1,
+                        MAX_ARRAY_DEPTH
+                    )));
+                }
                 let elem_ty = self.u32()?;
                 let count = self.u64()?;
+                if count > MAX_ARRAY_LEN {
+                    return Err(GgufError::LimitExceeded(format!(
+                        "GGUF array length {} exceeds max {}",
+                        count, MAX_ARRAY_LEN
+                    )));
+                }
                 let cap = usize::try_from(count).map_err(|_| GgufError::UnexpectedEof)?;
-                let mut items = Vec::with_capacity(cap);
+                let mut items = Vec::with_capacity(cap.min(MAX_PREALLOC));
                 for _ in 0..count {
-                    items.push(self.value(elem_ty)?);
+                    items.push(self.value(elem_ty, depth + 1)?);
                 }
                 MetadataValue::Array(items)
             }
@@ -279,6 +314,12 @@ impl<R: Read> Reader<R> {
     fn tensor_info(&mut self) -> Result<TensorInfo, GgufError> {
         let name = self.string()?;
         let n_dims = self.u32()?;
+        if n_dims > MAX_TENSOR_DIMS {
+            return Err(GgufError::LimitExceeded(format!(
+                "tensor '{}' n_dims {} exceeds max {}",
+                name, n_dims, MAX_TENSOR_DIMS
+            )));
+        }
         let mut dims = Vec::with_capacity(n_dims as usize);
         for _ in 0..n_dims {
             dims.push(self.u64()?);
@@ -292,6 +333,18 @@ impl<R: Read> Reader<R> {
             offset,
         })
     }
+}
+
+fn compute_data_offset(end_of_header: u64, alignment: u64) -> Result<u64, GgufError> {
+    end_of_header
+        .div_ceil(alignment)
+        .checked_mul(alignment)
+        .ok_or_else(|| {
+            GgufError::LimitExceeded(format!(
+                "data_offset overflow for end_of_header={} alignment={}",
+                end_of_header, alignment
+            ))
+        })
 }
 
 /// Stream the header, metadata KVs, and tensor info table from any `Read`.
@@ -312,16 +365,29 @@ pub fn read_gguf_metadata_from_reader<R: Read>(reader: R) -> Result<GgufFile, Gg
     let tensor_count = u64::from_le_bytes(header[8..16].try_into().unwrap());
     let kv_count = u64::from_le_bytes(header[16..24].try_into().unwrap());
 
+    if tensor_count > MAX_TENSOR_COUNT {
+        return Err(GgufError::LimitExceeded(format!(
+            "tensor_count {} exceeds max {}",
+            tensor_count, MAX_TENSOR_COUNT
+        )));
+    }
+    if kv_count > MAX_KV_COUNT {
+        return Err(GgufError::LimitExceeded(format!(
+            "kv_count {} exceeds max {}",
+            kv_count, MAX_KV_COUNT
+        )));
+    }
+
     let mut metadata = HashMap::new();
     for _ in 0..kv_count {
         let key = r.string()?;
         let ty = r.u32()?;
-        let value = r.value(ty)?;
+        let value = r.value(ty, 0)?;
         metadata.insert(key, value);
     }
 
     let tensor_cap = usize::try_from(tensor_count).map_err(|_| GgufError::UnexpectedEof)?;
-    let mut tensors = Vec::with_capacity(tensor_cap);
+    let mut tensors = Vec::with_capacity(tensor_cap.min(MAX_PREALLOC));
     for _ in 0..tensor_count {
         tensors.push(r.tensor_info()?);
     }
@@ -332,7 +398,7 @@ pub fn read_gguf_metadata_from_reader<R: Read>(reader: R) -> Result<GgufFile, Gg
         .filter(|&a| a > 0)
         .unwrap_or(32);
     let end_of_header = r.inner.bytes_read;
-    let data_offset = end_of_header.div_ceil(alignment) * alignment;
+    let data_offset = compute_data_offset(end_of_header, alignment)?;
 
     Ok(GgufFile {
         version,
@@ -481,6 +547,59 @@ mod tests {
         assert!(matches!(
             read_gguf_metadata(&bytes),
             Err(GgufError::UnsupportedVersion(2))
+        ));
+    }
+
+    #[test]
+    fn rejects_excessive_n_dims_and_array_nesting_and_overflow() {
+        // 1. n_dims > 8
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        write_u32(&mut buf, 3);
+        write_u64(&mut buf, 1);
+        write_u64(&mut buf, 0);
+        write_str(&mut buf, "bad.tensor");
+        write_u32(&mut buf, 9);
+        assert!(matches!(
+            read_gguf_metadata(&buf),
+            Err(GgufError::LimitExceeded(_))
+        ));
+
+        // 2. array nesting depth > 8 (9 nested array headers)
+        let mut deep = Vec::new();
+        deep.extend_from_slice(b"GGUF");
+        write_u32(&mut deep, 3);
+        write_u64(&mut deep, 0);
+        write_u64(&mut deep, 1);
+        write_str(&mut deep, "deep.arr");
+        write_u32(&mut deep, 9);
+        for _ in 0..8 {
+            write_u32(&mut deep, 9);
+            write_u64(&mut deep, 1);
+        }
+        write_u32(&mut deep, 4);
+        write_u64(&mut deep, 1);
+        write_u32(&mut deep, 42);
+        assert!(matches!(
+            read_gguf_metadata(&deep),
+            Err(GgufError::LimitExceeded(_))
+        ));
+
+        // 3. huge tensor_count / array count rejected safely without OOM
+        let mut huge_tc = Vec::new();
+        huge_tc.extend_from_slice(b"GGUF");
+        write_u32(&mut huge_tc, 3);
+        write_u64(&mut huge_tc, u64::MAX);
+        write_u64(&mut huge_tc, 0);
+        assert!(matches!(
+            read_gguf_metadata(&huge_tc),
+            Err(GgufError::LimitExceeded(_))
+        ));
+
+        // 4. checked_mul overflow in compute_data_offset
+        assert!(matches!(
+            compute_data_offset((1u64 << 63) + 100, (1u64 << 63) + 50),
+            Err(GgufError::LimitExceeded(_))
         ));
     }
 }

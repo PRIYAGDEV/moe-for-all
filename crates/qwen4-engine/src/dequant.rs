@@ -188,7 +188,12 @@ pub fn row_byte_size(ggml_type: u32, num_elems: usize) -> Result<usize, EngineEr
             num_elems, bs, ggml_type
         )));
     }
-    Ok((num_elems / bs) * tbs)
+    (num_elems / bs).checked_mul(tbs).ok_or_else(|| {
+        EngineError::InvalidShape(format!(
+            "row byte size overflow for {} elements of ggml_type {}",
+            num_elems, ggml_type
+        ))
+    })
 }
 
 #[inline]
@@ -2445,5 +2450,11 @@ mod tests {
             assert!((d0 - r0).abs() < 1e-3, "dot2 x0 mismatch type {}: {} vs {}", ggml_type, d0, r0);
             assert!((d1 - r1).abs() < 1e-3, "dot2 x1 mismatch type {}: {} vs {}", ggml_type, d1, r1);
         }
+    }
+
+    #[test]
+    fn row_byte_size_checks_overflow() {
+        assert!(row_byte_size(GGML_TYPE_F32, usize::MAX).is_err());
+        assert!(row_byte_size(GGML_TYPE_F16, (usize::MAX / 2) + 1).is_err());
     }
 }

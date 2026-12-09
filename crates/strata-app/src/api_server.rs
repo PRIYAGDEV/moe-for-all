@@ -6,13 +6,83 @@ use qwen4_engine::registry::ModelEntry;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TURBO_BACKEND_PORT: u16 = 18080;
-const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 32;
+
+/// Generate a per-session default bearer token using OS-seeded `RandomState`.
+pub fn generate_api_token() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    let s1 = RandomState::new().build_hasher().finish();
+    let s2 = RandomState::new().build_hasher().finish();
+    format!("moe-{:016x}{:016x}", s1, s2)
+}
+
+/// Return true only for `http://localhost`, `http://localhost:<port>`,
+/// `http://127.0.0.1`, or `http://127.0.0.1:<port>`.
+pub fn is_allowed_localhost_origin(origin: &str) -> bool {
+    if origin.contains(['\r', '\n', ' ', '\t', '\0']) {
+        return false;
+    }
+    let lower = origin.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://localhost") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://127.0.0.1") {
+        r
+    } else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(port_str) = rest.strip_prefix(':') {
+        !port_str.is_empty()
+            && port_str.bytes().all(|b| b.is_ascii_digit())
+            && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+    } else {
+        false
+    }
+}
+
+/// Build localhost-only CORS headers (echoes validated localhost `Origin`, never `*`).
+pub fn cors_headers_for_origin(origin: Option<&str>) -> String {
+    match origin.filter(|o| is_allowed_localhost_origin(o)) {
+        Some(allowed) => format!(
+            "Access-Control-Allow-Origin: {}\r\nVary: Origin\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, x-api-key, anthropic-version\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n",
+            allowed
+        ),
+        None => "Vary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n".to_string(),
+    }
+}
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn try_acquire_conn_slot(counter: &Arc<AtomicUsize>) -> Option<ActiveConnGuard> {
+    let mut cur = counter.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_CONCURRENT_CONNECTIONS {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Some(ActiveConnGuard(Arc::clone(counter))),
+            Err(actual) => cur = actual,
+        }
+    }
+}
 
 /// Live model state visible to incoming API requests.
 #[derive(Debug, Clone, Default)]
@@ -21,6 +91,7 @@ pub struct ApiSharedState {
     pub active_model: Option<String>,
     pub active_backend: String,
     pub turbo_ready: bool,
+    pub auth_token: Option<String>,
 }
 
 /// Handle managing the background HTTP/1.1 listener thread.
@@ -39,15 +110,26 @@ impl ApiServerHandle {
             .map_err(|e| format!("failed to configure API listener: {}", e))?;
 
         let running = Arc::new(AtomicBool::new(true));
+        let active_conns = Arc::new(AtomicUsize::new(0));
         let thread_running = Arc::clone(&running);
         let thread_shared = Arc::clone(&shared);
 
         let join = thread::spawn(move || {
             while thread_running.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _addr)) => {
+                    Ok((mut stream, _addr)) => {
+                        let Some(guard) = try_acquire_conn_slot(&active_conns) else {
+                            write_json_response(
+                                &mut stream,
+                                503,
+                                &json!({"error": {"message": "too many concurrent API connections"}}),
+                                None,
+                            );
+                            continue;
+                        };
                         let s = Arc::clone(&thread_shared);
                         thread::spawn(move || {
+                            let _conn_guard = guard;
                             handle_connection(stream, &s);
                         });
                     }
@@ -207,6 +289,62 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    remaining_budget: &mut usize,
+) -> Result<usize, u16> {
+    buf.clear();
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(_) => return Err(400),
+        };
+        if available.is_empty() {
+            return Ok(buf.len());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if take > *remaining_budget {
+                return Err(431);
+            }
+            buf.extend_from_slice(&available[..take]);
+            *remaining_budget -= take;
+            reader.consume(take);
+            return Ok(buf.len());
+        } else {
+            let take = available.len();
+            if take > *remaining_budget {
+                return Err(431);
+            }
+            buf.extend_from_slice(available);
+            *remaining_budget -= take;
+            reader.consume(take);
+        }
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_bearer(val: &str) -> Option<&str> {
+    let trimmed = val.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        let tok = trimmed[7..].trim();
+        (!tok.is_empty()).then_some(tok)
+    } else {
+        None
+    }
+}
+
 fn handle_connection(mut stream: TcpStream, shared: &Arc<RwLock<ApiSharedState>>) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
@@ -216,70 +354,174 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<RwLock<ApiSharedState>>
         return;
     };
     let mut reader = BufReader::new(read_clone);
+    let mut header_budget = MAX_HEADER_BYTES;
+    let mut line_buf = Vec::with_capacity(256);
 
-    let mut request_line = String::new();
-    if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
-        return;
+    match read_bounded_line(&mut reader, &mut line_buf, &mut header_budget) {
+        Ok(0) => return,
+        Ok(_) => {}
+        Err(code) => {
+            write_json_response(
+                &mut stream,
+                code,
+                &json!({"error": {"message": "request line too large or invalid"}}),
+                None,
+            );
+            return;
+        }
     }
+    let request_line = String::from_utf8_lossy(&line_buf);
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("").to_string();
     let raw_path = parts.next().unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or(raw_path);
+    let path = raw_path.split('?').next().unwrap_or(raw_path).to_string();
 
     let mut content_length = 0usize;
     let mut anthropic_version: Option<String> = None;
-    let mut header_line = String::new();
+    let mut origin: Option<String> = None;
+    let mut bearer_token: Option<String> = None;
+    let mut x_api_key: Option<String> = None;
+    let mut header_count = 0usize;
+
     loop {
-        header_line.clear();
-        let n = reader.read_line(&mut header_line).unwrap_or(0);
-        if n == 0 || header_line == "\r\n" || header_line == "\n" {
+        match read_bounded_line(&mut reader, &mut line_buf, &mut header_budget) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(code) => {
+                write_json_response(
+                    &mut stream,
+                    code,
+                    &json!({"error": {"message": "request headers exceed 64 KiB limit"}}),
+                    origin.as_deref(),
+                );
+                return;
+            }
+        }
+        if line_buf == b"\r\n" || line_buf == b"\n" {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            write_json_response(
+                &mut stream,
+                431,
+                &json!({"error": {"message": "too many request headers (max 64)"}}),
+                origin.as_deref(),
+            );
+            return;
+        }
+        let header_line = String::from_utf8_lossy(&line_buf);
         if let Some((k, v)) = header_line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().unwrap_or(0);
-            } else if k.trim().eq_ignore_ascii_case("anthropic-version") {
-                anthropic_version = Some(v.trim().to_string());
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                match val.parse::<usize>() {
+                    Ok(n) if n <= MAX_BODY_BYTES => content_length = n,
+                    _ => {
+                        write_json_response(
+                            &mut stream,
+                            413,
+                            &json!({"error": {"message": "invalid or oversized Content-Length"}}),
+                            origin.as_deref(),
+                        );
+                        return;
+                    }
+                }
+            } else if key.eq_ignore_ascii_case("anthropic-version") {
+                anthropic_version = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("origin") {
+                origin = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("authorization") {
+                bearer_token = extract_bearer(val).map(str::to_string);
+            } else if key.eq_ignore_ascii_case("x-api-key") && !val.is_empty() {
+                x_api_key = Some(val.to_string());
             }
         }
     }
 
-    let mut body = vec![0u8; content_length.min(16 * 1024 * 1024)];
-    if !body.is_empty() && reader.read_exact(&mut body).is_err() {
-        write_json_response(&mut stream, 400, &json!({"error": "incomplete request body"}));
-        return;
-    }
-
     if method == "OPTIONS" {
-        let hdr = build_options_response();
+        let hdr = build_options_response(origin.as_deref());
         let _ = stream.write_all(hdr.as_bytes());
         let _ = stream.flush();
         return;
     }
 
-    match (method, path) {
-        ("GET", "/health") => {
+    let mut body = vec![0u8; content_length];
+    if !body.is_empty() && reader.read_exact(&mut body).is_err() {
+        write_json_response(
+            &mut stream,
+            400,
+            &json!({"error": "incomplete request body"}),
+            origin.as_deref(),
+        );
+        return;
+    }
+
+    if method == "GET" && path == "/health" {
+        write_json_response(
+            &mut stream,
+            200,
+            &json!({"status": "ok", "app": "moe-for-all"}),
+            origin.as_deref(),
+        );
+        return;
+    }
+
+    let expected_token = {
+        let guard = shared.read().expect("API state lock poisoned");
+        guard
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
+    if let Some(ref expected) = expected_token {
+        let provided = bearer_token
+            .as_deref()
+            .or(x_api_key.as_deref())
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
             write_json_response(
                 &mut stream,
-                200,
-                &json!({"status": "ok", "app": "moe-for-all"}),
+                401,
+                &json!({"error": {"message": "unauthorized: invalid or missing bearer token"}}),
+                origin.as_deref(),
             );
+            return;
         }
+    }
+
+    match (method.as_str(), path.as_str()) {
         ("GET", "/v1/models") => {
             let guard = shared.read().expect("API state lock poisoned");
             let val = build_openai_models_json(&guard.models);
-            write_json_response(&mut stream, 200, &val);
+            write_json_response(&mut stream, 200, &val, origin.as_deref());
         }
         ("GET", "/api/tags") => {
             let guard = shared.read().expect("API state lock poisoned");
             let val = build_ollama_tags_json(&guard.models);
-            write_json_response(&mut stream, 200, &val);
+            write_json_response(&mut stream, 200, &val, origin.as_deref());
         }
         ("POST", "/v1/chat/completions") => {
-            proxy_upstream_post(&mut stream, &body, shared, "/v1/chat/completions", None);
+            proxy_upstream_post(
+                &mut stream,
+                &body,
+                shared,
+                "/v1/chat/completions",
+                None,
+                origin.as_deref(),
+            );
         }
         ("POST", "/v1/completions") => {
-            proxy_upstream_post(&mut stream, &body, shared, "/v1/completions", None);
+            proxy_upstream_post(
+                &mut stream,
+                &body,
+                shared,
+                "/v1/completions",
+                None,
+                origin.as_deref(),
+            );
         }
         ("POST", "/v1/messages") => {
             proxy_upstream_post(
@@ -288,26 +530,28 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<RwLock<ApiSharedState>>
                 shared,
                 "/v1/messages",
                 anthropic_version.as_deref(),
+                origin.as_deref(),
             );
         }
         ("POST", "/api/chat") | ("POST", "/api/generate") => {
-            handle_ollama_endpoint(&mut stream, &body, shared);
+            handle_ollama_endpoint(&mut stream, &body, shared, origin.as_deref());
         }
         _ => {
             write_json_response(
                 &mut stream,
                 404,
                 &json!({"error": {"message": format!("unknown route {} {}", method, path)}}),
+                origin.as_deref(),
             );
         }
     }
 }
 
 /// Build an HTTP/1.1 `204 No Content` CORS preflight response.
-pub fn build_options_response() -> String {
+pub fn build_options_response(origin: Option<&str>) -> String {
     format!(
         "HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
-        CORS_HEADERS
+        cors_headers_for_origin(origin)
     )
 }
 
@@ -344,14 +588,20 @@ fn proxy_upstream_post(
     shared: &Arc<RwLock<ApiSharedState>>,
     upstream_path: &str,
     anthropic_version: Option<&str>,
+    origin: Option<&str>,
 ) {
     if let Err((code, err_val)) = check_turbo_ready(shared) {
-        write_json_response(client, code, &err_val);
+        write_json_response(client, code, &err_val, origin);
         return;
     }
 
     let Ok(req_json) = serde_json::from_slice::<Value>(body) else {
-        write_json_response(client, 400, &json!({"error": {"message": "invalid JSON"}}));
+        write_json_response(
+            client,
+            400,
+            &json!({"error": {"message": "invalid JSON"}}),
+            origin,
+        );
         return;
     };
     let is_stream = req_json
@@ -376,6 +626,7 @@ fn proxy_upstream_post(
                 client,
                 502,
                 &json!({"error": {"message": format!("upstream error: {}", e)}}),
+                origin,
             );
             return;
         }
@@ -384,7 +635,7 @@ fn proxy_upstream_post(
     if is_stream {
         let hdr = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
-            CORS_HEADERS
+            cors_headers_for_origin(origin)
         );
         if client.write_all(hdr.as_bytes()).is_err() {
             return;
@@ -405,7 +656,7 @@ fn proxy_upstream_post(
         }
     } else {
         let text = resp.into_string().unwrap_or_else(|_| "{}".to_string());
-        write_raw_json(client, 200, &text);
+        write_raw_json(client, 200, &text, origin);
     }
 }
 
@@ -413,23 +664,24 @@ fn handle_ollama_endpoint(
     client: &mut TcpStream,
     body: &[u8],
     shared: &Arc<RwLock<ApiSharedState>>,
+    origin: Option<&str>,
 ) {
     let active_model = match check_turbo_ready(shared) {
         Ok(m) => m,
         Err((code, err_val)) => {
-            write_json_response(client, code, &err_val);
+            write_json_response(client, code, &err_val, origin);
             return;
         }
     };
     let Ok(req_json) = serde_json::from_slice::<Value>(body) else {
-        write_json_response(client, 400, &json!({"error": "invalid JSON"}));
+        write_json_response(client, 400, &json!({"error": "invalid JSON"}), origin);
         return;
     };
     let (openai_req, model_name, is_stream, is_chat) =
         match translate_ollama_chat_request(&req_json, &active_model) {
             Ok(v) => v,
             Err(e) => {
-                write_json_response(client, 400, &json!({"error": e}));
+                write_json_response(client, 400, &json!({"error": e}), origin);
                 return;
             }
         };
@@ -451,6 +703,7 @@ fn handle_ollama_endpoint(
                 client,
                 502,
                 &json!({"error": format!("upstream error: {}", e)}),
+                origin,
             );
             return;
         }
@@ -459,7 +712,7 @@ fn handle_ollama_endpoint(
     if is_stream {
         let hdr = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
-            CORS_HEADERS
+            cors_headers_for_origin(origin)
         );
         if client.write_all(hdr.as_bytes()).is_err() {
             return;
@@ -544,7 +797,7 @@ fn handle_ollama_endpoint(
                 "done_reason": "stop",
             })
         };
-        write_json_response(client, 200, &reply);
+        write_json_response(client, 200, &reply, origin);
     }
 }
 
@@ -552,24 +805,27 @@ fn status_reason(code: u16) -> &'static str {
     match code {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
         404 => "Not Found",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Error",
     }
 }
 
-fn write_json_response(stream: &mut TcpStream, code: u16, val: &Value) {
+fn write_json_response(stream: &mut TcpStream, code: u16, val: &Value, origin: Option<&str>) {
     let body = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string());
-    write_raw_json(stream, code, &body);
+    write_raw_json(stream, code, &body, origin);
 }
 
-fn write_raw_json(stream: &mut TcpStream, code: u16, json_body: &str) {
+fn write_raw_json(stream: &mut TcpStream, code: u16, json_body: &str, origin: Option<&str>) {
     let resp = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         code,
         status_reason(code),
-        CORS_HEADERS,
+        cors_headers_for_origin(origin),
         json_body.len(),
         json_body
     );
@@ -667,18 +923,26 @@ mod tests {
 
     #[test]
     fn options_cors_preflight_and_agent_routes_dispatch() {
-        let opt = build_options_response();
+        let opt = build_options_response(Some("http://localhost:3000"));
         assert!(opt.starts_with("HTTP/1.1 204 No Content\r\n"));
-        assert!(opt.contains("Access-Control-Allow-Origin: *\r\n"));
-        assert!(opt.contains("Access-Control-Allow-Headers: *\r\n"));
+        assert!(opt.contains("Access-Control-Allow-Origin: http://localhost:3000\r\n"));
+        assert!(!opt.contains("Access-Control-Allow-Origin: *"));
         assert!(opt.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"));
+
+        let opt_evil = build_options_response(Some("https://evil.com"));
+        assert!(!opt_evil.contains("Access-Control-Allow-Origin"));
+        assert!(is_allowed_localhost_origin("http://127.0.0.1:8080"));
+        assert!(!is_allowed_localhost_origin("http://localhost.evil.com"));
 
         // Find a free ephemeral port cleanly
         let probe = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = probe.local_addr().unwrap().port();
         drop(probe);
 
-        let shared = Arc::new(RwLock::new(ApiSharedState::default()));
+        let shared = Arc::new(RwLock::new(ApiSharedState {
+            auth_token: Some("secret-tok".to_string()),
+            ..Default::default()
+        }));
         let mut srv = ApiServerHandle::start(port, shared).unwrap();
 
         let send_raw = |req: &str| -> String {
@@ -689,25 +953,63 @@ mod tests {
             resp
         };
 
-        let r_opt = send_raw("OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let r_opt = send_raw(
+            "OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\nOrigin: http://127.0.0.1:5173\r\n\r\n",
+        );
         assert!(r_opt.starts_with("HTTP/1.1 204 No Content"));
-        assert!(r_opt.contains("Access-Control-Allow-Origin: *"));
-        assert!(r_opt.contains("Access-Control-Allow-Headers: *"));
-        assert!(r_opt.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS"));
+        assert!(r_opt.contains("Access-Control-Allow-Origin: http://127.0.0.1:5173"));
+        assert!(!r_opt.contains("Access-Control-Allow-Origin: *"));
 
-        // POST /v1/messages and POST /v1/completions route to proxy_upstream_post (503 when no model loaded, NOT 404)
+        // /health remains open; /v1/* requires bearer token when configured
+        let r_health = send_raw("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(r_health.starts_with("HTTP/1.1 200 OK"));
+
+        let r_unauth = send_raw(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_unauth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+        // POST /v1/messages and POST /v1/completions with bearer / x-api-key route to proxy_upstream_post
         let r_msg = send_raw(
-            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nanthropic-version: 2023-06-01\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nx-api-key: secret-tok\r\nanthropic-version: 2023-06-01\r\nContent-Length: 2\r\n\r\n{}",
         );
         assert!(r_msg.starts_with("HTTP/1.1 503 Service Unavailable"));
-        assert!(r_msg.contains("Access-Control-Allow-Headers: *"));
 
         let r_comp = send_raw(
-            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret-tok\r\nContent-Length: 2\r\n\r\n{}",
         );
         assert!(r_comp.starts_with("HTTP/1.1 503 Service Unavailable"));
         assert!(r_comp.contains("No model loaded"));
 
+        // > 64 headers rejected with 431
+        let mut many_hdrs = String::from("GET /health HTTP/1.1\r\nHost: localhost\r\n");
+        for i in 0..65 {
+            many_hdrs.push_str(&format!("X-H-{}: 1\r\n", i));
+        }
+        many_hdrs.push_str("\r\n");
+        let r_many = send_raw(&many_hdrs);
+        assert!(r_many.starts_with("HTTP/1.1 431"));
+
+        // > 64 KiB header rejected with 431
+        let big_hdr = format!(
+            "GET /health HTTP/1.1\r\nHost: localhost\r\nX-Big: {}\r\n\r\n",
+            "a".repeat(70 * 1024)
+        );
+        let r_big = send_raw(&big_hdr);
+        assert!(r_big.starts_with("HTTP/1.1 431"));
+
         srv.stop();
+    }
+
+    #[test]
+    fn concurrent_connection_cap_enforces_32_slots() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let mut guards = Vec::new();
+        for _ in 0..MAX_CONCURRENT_CONNECTIONS {
+            guards.push(try_acquire_conn_slot(&counter).unwrap());
+        }
+        assert!(try_acquire_conn_slot(&counter).is_none());
+        guards.pop();
+        assert!(try_acquire_conn_slot(&counter).is_some());
     }
 }

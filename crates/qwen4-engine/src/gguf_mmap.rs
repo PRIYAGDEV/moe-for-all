@@ -64,10 +64,10 @@ fn shard_sibling_path(shard1_path: &Path, shard_idx: usize, split_count: usize) 
 }
 
 fn tensor_byte_len(info: &TensorInfo) -> Result<usize, EngineError> {
-    if info.dims.is_empty() {
+    if info.dims.is_empty() || info.dims[0] == 0 {
         return Err(EngineError::InvalidShape(format!(
-            "tensor '{}' has empty dims",
-            info.name
+            "tensor '{}' has empty or zero dim[0] (dims={:?})",
+            info.name, info.dims
         )));
     }
     let row_elems = usize::try_from(info.dims[0]).map_err(|_| {
@@ -144,14 +144,17 @@ impl SplitGgufMmap {
     /// every tensor by name.
     pub fn open(shard1_path: &Path) -> Result<Self, EngineError> {
         let shard1_gguf = read_gguf_metadata_from_file(shard1_path)?;
-        let split_count = shard1_gguf
+        let split_count_u64 = shard1_gguf
             .metadata
             .get("split.count")
             .and_then(|v| v.as_u64())
-            .unwrap_or(1) as usize;
-        if split_count == 0 {
-            return Err(EngineError::SplitShardError("split.count cannot be 0".into()));
-        }
+            .unwrap_or(1);
+        let split_count = usize::try_from(split_count_u64)
+            .ok()
+            .filter(|&c| c > 0 && c <= 1024)
+            .ok_or_else(|| {
+                EngineError::SplitShardError(format!("invalid split.count {}", split_count_u64))
+            })?;
         if let Some(split_no) = shard1_gguf.metadata.get("split.no").and_then(|v| v.as_u64()) {
             if split_no != 0 {
                 return Err(EngineError::SplitShardError(format!(
@@ -253,8 +256,22 @@ impl SplitGgufMmap {
         num_rows: usize,
     ) -> Result<&[u8], EngineError> {
         let entry = self.get_tensor(name)?;
-        let row_elems = entry.info.dims[0] as usize;
+        if entry.info.dims.is_empty() || entry.info.dims[0] == 0 {
+            return Err(EngineError::InvalidShape(format!(
+                "tensor '{}' has empty or zero dim[0]",
+                name
+            )));
+        }
+        let row_elems = usize::try_from(entry.info.dims[0]).map_err(|_| {
+            EngineError::InvalidShape(format!("tensor '{}' dim[0] exceeds usize", name))
+        })?;
         let row_bytes = row_byte_size(entry.info.ggml_type, row_elems)?;
+        if row_bytes == 0 {
+            return Err(EngineError::InvalidShape(format!(
+                "tensor '{}' has zero row byte size",
+                name
+            )));
+        }
         let total_rows = entry.byte_len / row_bytes;
         let end_row = start_row.checked_add(num_rows).ok_or_else(|| {
             EngineError::InvalidShape(format!("row range overflow for '{}'", name))
@@ -265,9 +282,19 @@ impl SplitGgufMmap {
                 start_row, end_row, name, total_rows
             )));
         }
-        let start = entry.byte_offset + start_row * row_bytes;
-        let len = num_rows * row_bytes;
-        Ok(&self.shards[entry.shard_idx][start..start + len])
+        let start_off = start_row.checked_mul(row_bytes).ok_or_else(|| {
+            EngineError::InvalidShape(format!("row offset overflow for '{}'", name))
+        })?;
+        let start = entry.byte_offset.checked_add(start_off).ok_or_else(|| {
+            EngineError::InvalidShape(format!("byte offset overflow for '{}'", name))
+        })?;
+        let len = num_rows.checked_mul(row_bytes).ok_or_else(|| {
+            EngineError::InvalidShape(format!("row len overflow for '{}'", name))
+        })?;
+        let end = start.checked_add(len).ok_or_else(|| {
+            EngineError::InvalidShape(format!("slice end overflow for '{}'", name))
+        })?;
+        Ok(&self.shards[entry.shard_idx][start..end])
     }
 
     /// Return the zero-copy packed byte slice for `expert_idx` in a 3D MoE
@@ -280,15 +307,22 @@ impl SplitGgufMmap {
                 name, entry.info.dims
             )));
         }
-        let expert_rows = entry.info.dims[1] as usize;
-        let num_experts = entry.info.dims[2] as usize;
+        let expert_rows = usize::try_from(entry.info.dims[1]).map_err(|_| {
+            EngineError::InvalidShape(format!("tensor '{}' dim[1] exceeds usize", name))
+        })?;
+        let num_experts = usize::try_from(entry.info.dims[2]).map_err(|_| {
+            EngineError::InvalidShape(format!("tensor '{}' dim[2] exceeds usize", name))
+        })?;
         if expert_idx >= num_experts {
             return Err(EngineError::InvalidShape(format!(
                 "expert_idx {} out of bounds for '{}' ({} experts)",
                 expert_idx, name, num_experts
             )));
         }
-        self.slice_rows_bytes(name, expert_idx * expert_rows, expert_rows)
+        let start_row = expert_idx.checked_mul(expert_rows).ok_or_else(|| {
+            EngineError::InvalidShape(format!("expert row offset overflow for '{}'", name))
+        })?;
+        self.slice_rows_bytes(name, start_row, expert_rows)
     }
 }
 
@@ -391,6 +425,20 @@ mod tests {
         let _ = std::fs::remove_file(&p1);
         let _ = std::fs::remove_file(&p2);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn rejects_zero_dim0_without_div_zero() {
+        let info = TensorInfo {
+            name: "zero.weight".to_string(),
+            dims: vec![0, 4],
+            ggml_type: GGML_TYPE_F32,
+            offset: 0,
+        };
+        assert!(matches!(
+            tensor_byte_len(&info),
+            Err(EngineError::InvalidShape(_))
+        ));
     }
 
     #[test]

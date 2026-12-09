@@ -650,6 +650,40 @@ pub fn gdn_recurrent_step(
     d_v: usize,
     y_out: &mut [f32],
 ) {
+    let expected_state_len = d_k
+        .checked_mul(d_v)
+        .expect("gdn_recurrent_step: d_k * d_v overflow");
+    assert!(
+        s_state.len() >= expected_state_len,
+        "gdn_recurrent_step: s_state len {} < d_k * d_v ({})",
+        s_state.len(),
+        expected_state_len
+    );
+    assert!(
+        q_hat.len() >= d_k,
+        "gdn_recurrent_step: q_hat len {} < d_k ({})",
+        q_hat.len(),
+        d_k
+    );
+    assert!(
+        k_hat.len() >= d_k,
+        "gdn_recurrent_step: k_hat len {} < d_k ({})",
+        k_hat.len(),
+        d_k
+    );
+    assert!(
+        v.len() >= d_v,
+        "gdn_recurrent_step: v len {} < d_v ({})",
+        v.len(),
+        d_v
+    );
+    assert!(
+        y_out.len() >= d_v,
+        "gdn_recurrent_step: y_out len {} < d_v ({})",
+        y_out.len(),
+        d_v
+    );
+
     #[cfg(target_arch = "x86_64")]
     if d_v > 0
         && d_v <= 256
@@ -657,9 +691,10 @@ pub fn gdn_recurrent_step(
         && std::is_x86_feature_detected!("avx2")
         && std::is_x86_feature_detected!("fma")
     {
-        // SAFETY: runtime AVX2+FMA verified; `d_v % 8 == 0 && d_v <= 256` ensures
-        // stack buffers (`kv_mem`, `delta`) and slices (`s_state`, `v`, `y_out`)
-        // have sufficient elements for every 8-lane load/store.
+        // SAFETY: runtime AVX2+FMA verified; slice lengths asserted above and
+        // `d_v % 8 == 0 && d_v <= 256` ensures stack buffers (`kv_mem`, `delta`)
+        // and slices (`s_state`, `q_hat`, `k_hat`, `v`, `y_out`) have sufficient
+        // elements for every unchecked index and 8-lane load/store.
         unsafe {
             gdn_recurrent_step_avx2(s_state, q_hat, k_hat, v, gamma, beta, d_k, d_v, y_out);
         }
@@ -3834,5 +3869,16 @@ mod tests {
         for (a, b) in s_avx.iter().zip(s_ref.iter()) {
             assert!((a - b).abs() < 1e-5, "gdn s mismatch {} vs {}", a, b);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "s_state len")]
+    fn gdn_recurrent_step_rejects_short_slices() {
+        let mut s = vec![0.0_f32; 8]; // too short for 8 * 8 = 64
+        let q = vec![0.0_f32; 8];
+        let k = vec![0.0_f32; 8];
+        let v = vec![0.0_f32; 8];
+        let mut y = vec![0.0_f32; 8];
+        gdn_recurrent_step(&mut s, &q, &k, &v, 0.5, 0.5, 8, 8, &mut y);
     }
 }

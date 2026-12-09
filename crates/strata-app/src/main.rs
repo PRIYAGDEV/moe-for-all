@@ -11,8 +11,8 @@ use api_server::{ApiServerHandle, ApiSharedState};
 use backend::{AppCommand, AppEvent, BackendHandle, ChatMessage};
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke};
 use hub::{
-    curated_catalog, evaluate_fit, runtime_install_dir, CatalogModel, FitLevel, HfDownloadGroup,
-    HfSearchHit, HubEvent, HubWorker,
+    curated_catalog, evaluate_fit, format_compact_count, runtime_install_dir, CatalogModel,
+    FitLevel, HfModelCard, HfQuantOption, HfSort, HubEvent, HubWorker,
 };
 use qwen4_engine::registry::{AutoLaunchPlan, BackendChoice, HardwareProfile, ModelEntry};
 use std::path::PathBuf;
@@ -117,15 +117,22 @@ struct MoeForAllApp {
     catalog: Vec<CatalogModel>,
     hf_query: String,
     hf_repo_input: String,
+    hf_sort: HfSort,
+    hf_gguf_only: bool,
+    hf_limit: usize,
+    hf_token: String,
+    hub_loaded_once: bool,
     hf_searching: bool,
-    hf_hits: Vec<HfSearchHit>,
+    hf_cards: Vec<HfModelCard>,
     hf_inspected_repo: Option<String>,
-    hf_repo_files: Vec<HfDownloadGroup>,
+    hf_inspected_done: bool,
+    hf_repo_files: Vec<HfQuantOption>,
     hub_status: String,
     download_active: bool,
     download_label: String,
     download_bytes: u64,
     download_total: u64,
+    download_speed_mbps: f64,
     runtime_fetching: bool,
     runtime_status: String,
 
@@ -180,15 +187,22 @@ impl MoeForAllApp {
             catalog: curated_catalog(),
             hf_query: String::new(),
             hf_repo_input: "unsloth/Qwen4-35B-A3B-GGUF".to_string(),
+            hf_sort: HfSort::Trending,
+            hf_gguf_only: true,
+            hf_limit: 30,
+            hf_token: String::new(),
+            hub_loaded_once: false,
             hf_searching: false,
-            hf_hits: Vec::new(),
+            hf_cards: Vec::new(),
             hf_inspected_repo: None,
+            hf_inspected_done: false,
             hf_repo_files: Vec::new(),
-            hub_status: "Select a starter model or search Hugging Face GGUF repos.".to_string(),
+            hub_status: "Open Model Hub to browse live Hugging Face models.".to_string(),
             download_active: false,
             download_label: String::new(),
             download_bytes: 0,
             download_total: 0,
+            download_speed_mbps: 0.0,
             runtime_fetching: false,
             runtime_status: String::new(),
             messages: Vec::new(),
@@ -304,31 +318,33 @@ impl MoeForAllApp {
 
         for hev in self.hub_worker.drain_events() {
             match hev {
-                HubEvent::SearchDone(res) => {
+                HubEvent::BrowseDone(res) => {
                     self.hf_searching = false;
                     match res {
-                        Ok(hits) => {
-                            self.hub_status = format!("Found {} GGUF repos.", hits.len());
-                            self.hf_hits = hits;
+                        Ok(cards) => {
+                            self.hub_status = format!("Showing {} Hugging Face models.", cards.len());
+                            self.hf_cards = cards;
                         }
                         Err(e) => {
-                            self.hub_status = format!("Search failed: {}", e);
+                            self.hub_status = format!("Hub error: {}", e);
                         }
                     }
                 }
-                HubEvent::RepoFilesDone { repo_id, result } => {
+                HubEvent::RepoQuantsDone { repo_id, result } => {
                     self.hf_searching = false;
+                    self.hf_inspected_repo = Some(repo_id.clone());
+                    self.hf_inspected_done = true;
                     match result {
                         Ok(groups) => {
-                            self.hub_status = format!(
-                                "{}: {} downloadable GGUF entry/entries.",
-                                repo_id,
-                                groups.len()
-                            );
-                            self.hf_inspected_repo = Some(repo_id);
+                            self.hub_status = if groups.is_empty() {
+                                format!("{}: 0 .gguf files found.", repo_id)
+                            } else {
+                                format!("{}: {} GGUF quant(s) available.", repo_id, groups.len())
+                            };
                             self.hf_repo_files = groups;
                         }
                         Err(e) => {
+                            self.hf_repo_files.clear();
                             self.hub_status = format!("Repo inspect failed: {}", e);
                         }
                     }
@@ -337,10 +353,12 @@ impl MoeForAllApp {
                     label,
                     downloaded_bytes,
                     total_bytes,
+                    speed_mbps,
                 } => {
                     self.download_label = label;
                     self.download_bytes = downloaded_bytes;
                     self.download_total = total_bytes;
+                    self.download_speed_mbps = speed_mbps;
                 }
                 HubEvent::DownloadFinished(res) => {
                     self.download_active = false;
@@ -592,44 +610,115 @@ impl MoeForAllApp {
         }
     }
 
+    fn trigger_hf_browse(&mut self, ctx: &egui::Context) {
+        self.hub_loaded_once = true;
+        self.hf_searching = true;
+        let q = self.hf_query.trim();
+        self.hub_status = if q.is_empty() {
+            format!("Loading {} models from Hugging Face...", self.hf_sort.label())
+        } else {
+            format!("Searching Hugging Face for '{}'...", q)
+        };
+        let tok = (!self.hf_token.trim().is_empty()).then(|| self.hf_token.clone());
+        self.hub_worker.start_browse(
+            ctx.clone(),
+            self.hf_query.clone(),
+            self.hf_sort,
+            self.hf_gguf_only,
+            self.hf_limit,
+            tok,
+        );
+    }
+
+    fn trigger_inspect_repo(&mut self, ctx: &egui::Context, repo_id: String, is_moe: bool) {
+        self.hf_searching = true;
+        self.hf_inspected_done = false;
+        self.hf_repo_input = repo_id.clone();
+        self.hub_status = format!("Fetching files in {}...", repo_id);
+        let tok = (!self.hf_token.trim().is_empty()).then(|| self.hf_token.clone());
+        self.hub_worker
+            .start_list_repo(ctx.clone(), repo_id, is_moe, tok);
+    }
+
     fn render_hub_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(RichText::new("Model Hub (Hugging Face)").strong().size(13.5));
+        if !self.hub_loaded_once && !self.hf_searching {
+            self.trigger_hf_browse(ctx);
+        }
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Hugging Face Hub").strong().size(13.5));
+            if self.hf_searching {
+                ui.spinner();
+            }
+        });
         ui.label(RichText::new(&self.hub_status).size(11.0).color(TEXT_MUTED));
         ui.add_space(4.0);
 
+        let mut run_browse = false;
         ui.horizontal(|ui| {
-            ui.add(
+            let search_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.hf_query)
-                    .desired_width(190.0)
-                    .hint_text("Search HF GGUF (e.g. qwen4)..."),
+                    .desired_width(188.0)
+                    .hint_text("Search all Hugging Face models..."),
             );
+            if search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                self.hf_limit = 30;
+                run_browse = true;
+            }
             if ui
                 .add_enabled(!self.hf_searching, egui::Button::new("Search"))
                 .clicked()
-                && !self.hf_query.trim().is_empty()
             {
-                self.hf_searching = true;
-                self.hub_status = format!("Searching '{}'...", self.hf_query.trim());
-                self.hub_worker
-                    .start_search(ctx.clone(), self.hf_query.clone());
+                self.hf_limit = 30;
+                run_browse = true;
             }
         });
+
+        ui.horizontal_wrapped(|ui| {
+            for s in [
+                HfSort::Trending,
+                HfSort::Downloads,
+                HfSort::Likes,
+                HfSort::Recent,
+            ] {
+                if ui
+                    .selectable_label(self.hf_sort == s, RichText::new(s.label()).size(11.0))
+                    .clicked()
+                    && self.hf_sort != s
+                {
+                    self.hf_sort = s;
+                    self.hf_limit = 30;
+                    run_browse = true;
+                }
+            }
+            if ui
+                .checkbox(&mut self.hf_gguf_only, RichText::new("GGUF only").size(11.0))
+                .changed()
+            {
+                self.hf_limit = 30;
+                run_browse = true;
+            }
+        });
+
+        if run_browse && !self.hf_searching {
+            self.trigger_hf_browse(ctx);
+        }
 
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.hf_repo_input)
-                    .desired_width(190.0)
+                    .desired_width(188.0)
                     .hint_text("owner/repo-GGUF"),
             );
             if ui
-                .add_enabled(!self.hf_searching, egui::Button::new("Files"))
+                .add_enabled(!self.hf_searching, egui::Button::new("Quants"))
                 .clicked()
                 && !self.hf_repo_input.trim().is_empty()
             {
-                self.hf_searching = true;
-                self.hub_status = format!("Listing {}...", self.hf_repo_input.trim());
-                self.hub_worker
-                    .start_list_repo(ctx.clone(), self.hf_repo_input.clone(), false);
+                let repo = self.hf_repo_input.clone();
+                let moe = repo.to_ascii_lowercase().contains("moe")
+                    || repo.to_ascii_lowercase().contains("a3b");
+                self.trigger_inspect_repo(ctx, repo, moe);
             }
         });
 
@@ -652,7 +741,13 @@ impl MoeForAllApp {
                     ui.add(
                         egui::ProgressBar::new(frac)
                             .fill(ACCENT)
-                            .text(format!("{:.2} / {:.2} GB ({:.0}%)", got_gb, tot_gb, frac * 100.0)),
+                            .text(format!(
+                                "{:.2}/{:.2} GB ({:.0}%) • {:.1} MB/s",
+                                got_gb,
+                                tot_gb,
+                                frac * 100.0,
+                                self.download_speed_mbps
+                            )),
                     );
                     if ui
                         .add(egui::Button::new("Cancel Download").fill(DANGER))
@@ -664,96 +759,169 @@ impl MoeForAllApp {
         }
 
         ui.add_space(6.0);
+        let mut find_gguf_query: Option<String> = None;
+        let mut inspect_req: Option<(String, bool)> = None;
+        let mut load_more = false;
+
         egui::ScrollArea::vertical()
             .id_salt("hub_scroll")
-            .max_height(460.0)
             .show(ui, |ui| {
-                if !self.hf_repo_files.is_empty() {
-                    ui.label(
-                        RichText::new(format!(
-                            "Files in {}",
-                            self.hf_inspected_repo.as_deref().unwrap_or("")
-                        ))
-                        .strong()
-                        .size(12.0),
-                    );
-                    let mut dl_group: Option<HfDownloadGroup> = None;
-                    for g in &self.hf_repo_files {
-                        egui::Frame::new()
-                            .fill(BG_CARD)
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::same(6))
-                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(RichText::new(&g.label).size(11.5).strong());
-                                ui.horizontal_wrapped(|ui| {
-                                    Self::render_fit_badge(ui, g.total_bytes, g.is_moe, &self.hw);
-                                    let gb = g.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                                    ui.label(
-                                        RichText::new(format!("{:.2} GB", gb))
-                                            .size(11.0)
-                                            .color(TEXT_MUTED),
-                                    );
-                                    if ui
-                                        .add_enabled(
-                                            !self.download_active,
-                                            egui::Button::new("Download").fill(ACCENT),
-                                        )
-                                        .clicked()
-                                    {
-                                        dl_group = Some(g.clone());
-                                    }
-                                });
-                            });
-                        ui.add_space(4.0);
+                if let Some(repo) = self.hf_inspected_repo.clone() {
+                    if self.hf_inspected_done {
+                        ui.label(RichText::new(format!("Quants in {}", repo)).strong().size(12.0));
+                        if self.hf_repo_files.is_empty() {
+                            ui.label(
+                                RichText::new("No .gguf files in this repo.")
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            let short = repo.split('/').next_back().unwrap_or(&repo).to_string();
+                            if ui
+                                .button(format!("Find GGUF conversions of {}", short))
+                                .clicked()
+                            {
+                                find_gguf_query = Some(format!("{} GGUF", short));
+                            }
+                        } else {
+                            let mut dl_group: Option<HfQuantOption> = None;
+                            for g in &self.hf_repo_files {
+                                egui::Frame::new()
+                                    .fill(BG_CARD)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::same(6))
+                                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal_wrapped(|ui| {
+                                            egui::Frame::new()
+                                                .fill(ACCENT.linear_multiply(0.22))
+                                                .corner_radius(CornerRadius::same(5))
+                                                .inner_margin(egui::Margin::symmetric(5, 1))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(&g.quant_label)
+                                                            .size(10.5)
+                                                            .strong()
+                                                            .color(Color32::WHITE),
+                                                    );
+                                                });
+                                            Self::render_fit_badge(
+                                                ui,
+                                                g.total_bytes,
+                                                g.is_moe,
+                                                &self.hw,
+                                            );
+                                            let gb =
+                                                g.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{:.2} GB • {}f",
+                                                    gb,
+                                                    g.files.len()
+                                                ))
+                                                .size(11.0)
+                                                .color(TEXT_MUTED),
+                                            );
+                                        });
+                                        ui.label(
+                                            RichText::new(&g.label).size(10.5).color(TEXT_MUTED),
+                                        );
+                                        if ui
+                                            .add_enabled(
+                                                !self.download_active,
+                                                egui::Button::new("Download").fill(ACCENT),
+                                            )
+                                            .clicked()
+                                        {
+                                            dl_group = Some(g.clone());
+                                        }
+                                    });
+                                ui.add_space(4.0);
+                            }
+                            if let Some(group) = dl_group {
+                                self.download_active = true;
+                                self.download_bytes = 0;
+                                self.download_total = group.total_bytes;
+                                self.download_speed_mbps = 0.0;
+                                self.download_label = group.label.clone();
+                                let tok = (!self.hf_token.trim().is_empty())
+                                    .then(|| self.hf_token.clone());
+                                self.hub_worker.start_download(
+                                    ctx.clone(),
+                                    group,
+                                    PathBuf::from(&self.models_dir),
+                                    tok,
+                                );
+                            }
+                        }
+                        ui.separator();
                     }
-                    if let Some(group) = dl_group {
-                        self.download_active = true;
-                        self.download_bytes = 0;
-                        self.download_total = group.total_bytes;
-                        self.download_label = group.label.clone();
-                        self.hub_worker.start_download(
-                            ctx.clone(),
-                            group,
-                            PathBuf::from(&self.models_dir),
-                        );
-                    }
-                    ui.separator();
                 }
 
-                if !self.hf_hits.is_empty() {
-                    ui.label(RichText::new("HF Search Results").strong().size(12.0));
-                    for hit in &self.hf_hits {
+                if !self.hf_cards.is_empty() {
+                    ui.label(
+                        RichText::new(format!("Hugging Face ({})", self.hf_sort.label()))
+                            .strong()
+                            .size(12.0),
+                    );
+                    for card in &self.hf_cards {
                         egui::Frame::new()
                             .fill(BG_CARD)
                             .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::same(6))
+                            .inner_margin(egui::Margin::same(7))
                             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.label(RichText::new(&hit.repo_id).size(11.5).strong());
-                                ui.horizontal(|ui| {
+                                ui.label(RichText::new(&card.repo_id).size(11.5).strong());
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "{} dl • {} likes",
-                                            hit.downloads, hit.likes
+                                            "↓ {}  ♥ {}",
+                                            format_compact_count(card.downloads),
+                                            format_compact_count(card.likes)
                                         ))
                                         .size(10.5)
                                         .color(TEXT_MUTED),
                                     );
-                                    if ui.small_button("Inspect Files").clicked() {
-                                        self.hf_searching = true;
-                                        self.hf_repo_input = hit.repo_id.clone();
-                                        self.hub_worker.start_list_repo(
-                                            ctx.clone(),
-                                            hit.repo_id.clone(),
-                                            hit.is_moe_guess,
-                                        );
+                                    if card.is_gguf {
+                                        egui::Frame::new()
+                                            .fill(SUCCESS.linear_multiply(0.2))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::symmetric(4, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("GGUF")
+                                                        .size(9.5)
+                                                        .color(SUCCESS),
+                                                );
+                                            });
+                                    }
+                                    if card.gated {
+                                        egui::Frame::new()
+                                            .fill(AMBER.linear_multiply(0.2))
+                                            .corner_radius(CornerRadius::same(4))
+                                            .inner_margin(egui::Margin::symmetric(4, 1))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new("Gated").size(9.5).color(AMBER),
+                                                );
+                                            });
                                     }
                                 });
+                                if ui
+                                    .add_enabled(!self.hf_searching, egui::Button::new("View Quants"))
+                                    .clicked()
+                                {
+                                    inspect_req = Some((card.repo_id.clone(), card.is_moe_guess));
+                                }
                             });
                         ui.add_space(4.0);
+                    }
+                    if ui
+                        .add_enabled(!self.hf_searching, egui::Button::new("Load More (+30)"))
+                        .clicked()
+                    {
+                        load_more = true;
                     }
                     ui.separator();
                 }
@@ -779,22 +947,27 @@ impl MoeForAllApp {
                             ui.label(RichText::new(cat.summary).size(11.0).color(TEXT_MUTED));
                             ui.add_space(3.0);
                             if ui
-                                .add_enabled(!self.hf_searching, egui::Button::new("Inspect Repo"))
+                                .add_enabled(!self.hf_searching, egui::Button::new("View Quants"))
                                 .clicked()
                             {
-                                self.hf_searching = true;
-                                self.hf_repo_input = cat.repo_id.to_string();
-                                self.hub_status = format!("Listing {}...", cat.repo_id);
-                                self.hub_worker.start_list_repo(
-                                    ctx.clone(),
-                                    cat.repo_id.to_string(),
-                                    cat.is_moe,
-                                );
+                                inspect_req = Some((cat.repo_id.to_string(), cat.is_moe));
                             }
                         });
                     ui.add_space(6.0);
                 }
             });
+
+        if let Some(q) = find_gguf_query {
+            self.hf_query = q;
+            self.hf_gguf_only = true;
+            self.hf_limit = 30;
+            self.trigger_hf_browse(ctx);
+        } else if let Some((repo, moe)) = inspect_req {
+            self.trigger_inspect_repo(ctx, repo, moe);
+        } else if load_more {
+            self.hf_limit += 30;
+            self.trigger_hf_browse(ctx);
+        }
     }
 
     fn render_api_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -992,6 +1165,17 @@ impl MoeForAllApp {
                 .step_by(0.05)
                 .text("Temp"),
         );
+
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("HF Token:").size(11.5).color(TEXT_MUTED));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.hf_token)
+                    .password(true)
+                    .desired_width(170.0)
+                    .hint_text("hf_... (optional, gated repos)"),
+            );
+        });
 
         ui.add_space(8.0);
         if ui

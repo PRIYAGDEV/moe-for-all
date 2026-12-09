@@ -1,0 +1,53 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-cpu:
+    name: Build Windows x64 (CPU Portable)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p strata-app -p qwen4-bench
+
+      - name: Package release archive
+        shell: pwsh
+        run: |
+          $stage = "dist"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\release\moe-for-all.exe" "$stage\moe-for-all.exe"
+          Copy-Item "target\release\qwen4-bench.exe" "$stage\qwen4-bench.exe"
+          Copy-Item "crates\strata-app\assets\moe-for-all.ico" "$stage\moe-for-all.ico"
+          Copy-Item "install-windows.ps1" "$stage\install-windows.ps1"
+          Copy-Item "README.md" "$stage\README.md"
+          Copy-Item "LICENSE" "$stage\LICENSE"
+
+          $zipName = "MOE-FOR-ALL-${{ github.ref_name }}-win-x64-cpu.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipName -Force
+          Write-Host "Created $zipName"
+
+      - name: Attach archive to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MOE-FOR-ALL-${{ github.ref_name }}-win-x64-cpu.zip
+          generate_release_notes: true

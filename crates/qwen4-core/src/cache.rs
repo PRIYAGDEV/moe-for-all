@@ -6,7 +6,7 @@
 //! (layer, expert) to the loader thread, deduplicated so the same expert
 //! is never queued twice.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// LRU cache of expert ids, bounded by slot count. A "slot" is one whole
 /// expert (all of its gate/up/down weights for one layer).
@@ -96,6 +96,148 @@ impl ExpertCache {
         } else {
             self.hits as f64 / total as f64
         }
+    }
+}
+
+/// Per-slot residency metadata for [`AdaptiveExpertCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResidentMeta {
+    pub looks: u8,
+    pub last_step: u64,
+}
+
+/// Basalt-inspired frequency-decayed admission & look-capped victim expert cache.
+///
+/// Cold 1-shot misses do not evict hot resident experts; a cold expert must be
+/// seen `promote_uses` times within `promote_window` steps before displacing
+/// the resident victim with the lowest `(looks, last_step)`.
+pub struct AdaptiveExpertCache {
+    capacity_slots: usize,
+    look_cap: u8,
+    half_life: u64,
+    promote_window: u64,
+    promote_uses: u32,
+    step: u64,
+    resident: HashMap<u32, ResidentMeta>,
+    cold_uses: HashMap<u32, (u32, u64)>,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+impl AdaptiveExpertCache {
+    pub fn new(capacity_slots: usize) -> Self {
+        Self::with_params(capacity_slots, 128, 64, 3)
+    }
+
+    pub fn with_params(
+        capacity_slots: usize,
+        half_life: u64,
+        promote_window: u64,
+        promote_uses: u32,
+    ) -> Self {
+        Self {
+            capacity_slots,
+            look_cap: 15,
+            half_life,
+            promote_window,
+            promote_uses: promote_uses.max(1),
+            step: 0,
+            resident: HashMap::with_capacity(capacity_slots),
+            cold_uses: HashMap::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    pub fn is_cached(&self, expert: u32) -> bool {
+        self.resident.contains_key(&expert)
+    }
+
+    pub fn len(&self) -> usize {
+        self.resident.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.resident.is_empty()
+    }
+
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.hits + self.misses;
+        if total == 0 {
+            0.0
+        } else {
+            self.hits as f64 / total as f64
+        }
+    }
+
+    /// Record an access to `expert`. Returns `true` on resident hit, `false` on miss.
+    pub fn access(&mut self, expert: u32) -> bool {
+        self.step += 1;
+        if self.capacity_slots == 0 {
+            self.misses += 1;
+            return false;
+        }
+
+        if self.half_life > 0 && self.step % self.half_life == 0 {
+            for meta in self.resident.values_mut() {
+                meta.looks /= 2;
+            }
+            self.cold_uses.retain(|_, (uses, _)| {
+                *uses /= 2;
+                *uses > 0
+            });
+        }
+
+        if let Some(meta) = self.resident.get_mut(&expert) {
+            self.hits += 1;
+            meta.looks = (meta.looks + 1).min(self.look_cap);
+            meta.last_step = self.step;
+            return true;
+        }
+
+        self.misses += 1;
+        if self.resident.len() < self.capacity_slots {
+            self.cold_uses.remove(&expert);
+            self.resident.insert(
+                expert,
+                ResidentMeta {
+                    looks: 1,
+                    last_step: self.step,
+                },
+            );
+            return false;
+        }
+
+        let uses = {
+            let entry = self.cold_uses.entry(expert).or_insert((0, self.step));
+            if self.step.saturating_sub(entry.1) > self.promote_window {
+                entry.0 = 1;
+            } else {
+                entry.0 = entry.0.saturating_add(1);
+            }
+            entry.1 = self.step;
+            entry.0
+        };
+
+        if uses >= self.promote_uses {
+            if let Some((&victim, _)) = self
+                .resident
+                .iter()
+                .min_by_key(|(&id, m)| (m.looks, m.last_step, id))
+            {
+                self.resident.remove(&victim);
+            }
+            self.cold_uses.remove(&expert);
+            self.resident.insert(
+                expert,
+                ResidentMeta {
+                    looks: 1,
+                    last_step: self.step,
+                },
+            );
+        }
+
+        false
     }
 }
 
@@ -229,5 +371,58 @@ mod tests {
         cache.insert(1);
         assert!(cache.is_empty());
         assert!(!cache.contains(1));
+    }
+
+    #[test]
+    fn adaptive_cache_blocks_one_shot_misses_and_promotes_warm_experts() {
+        let mut cache = AdaptiveExpertCache::new(2);
+        // Fill 2 slots with hot experts 1 and 2, building their `looks`
+        assert!(!cache.access(1));
+        assert!(!cache.access(2));
+        for _ in 0..5 {
+            assert!(cache.access(1));
+            assert!(cache.access(2));
+        }
+
+        // 1-shot cold misses must NOT evict hot experts 1 or 2
+        for cold in 100..120 {
+            assert!(!cache.access(cold));
+            assert!(cache.is_cached(1));
+            assert!(cache.is_cached(2));
+            assert!(!cache.is_cached(cold));
+        }
+
+        // Repeated warm expert (3 hits within promote_window=64) SHOULD promote,
+        // evicting whichever resident has the lowest (looks, last_step)
+        assert!(!cache.access(200)); // use 1
+        assert!(!cache.access(200)); // use 2
+        assert!(!cache.access(200)); // use 3 -> promoted!
+        assert!(cache.is_cached(200));
+        assert_eq!(cache.len(), 2);
+        // Expert 2 was accessed more recently than expert 1 at equal looks=6
+        assert!(cache.is_cached(2));
+        assert!(!cache.is_cached(1));
+    }
+
+    #[test]
+    fn adaptive_cache_decays_looks_and_resets_stale_cold_uses() {
+        let mut cache = AdaptiveExpertCache::with_params(1, 10, 4, 3);
+        assert!(!cache.access(10)); // step 1: looks=1
+        for _ in 0..14 {
+            assert!(cache.access(10));
+        }
+        // At step 10, looks=9 halved to 4 then bumped to 5; steps 11..15 bump to 10.
+        assert_eq!(cache.resident.get(&10).unwrap().looks, 10);
+
+        // Cold expert 20 seen twice, then stale gap > promote_window=4
+        assert!(!cache.access(20));
+        assert!(!cache.access(20));
+        for _ in 0..6 {
+            assert!(cache.access(10));
+        }
+        // Next access to 20 resets cold_uses to 1 (does not promote)
+        assert!(!cache.access(20));
+        assert!(!cache.is_cached(20));
+        assert!(cache.is_cached(10));
     }
 }

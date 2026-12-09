@@ -7,10 +7,10 @@
 
 use crate::dequant::{
     dequantize_row, expert_slice_bytes, matvec2_quantized, matvec2_quantized_serial,
-    matvec_quantized, matvec_quantized_serial, GGML_TYPE_Q8_0,
+    matvec_quantized, matvec_quantized_serial, row_byte_size, GGML_TYPE_Q8_0,
 };
 use crate::gguf_mmap::SplitGgufMmap;
-use crate::mtp::{MtpDraftHead, MtpState};
+use crate::mtp::{DraftVocabSet, MtpDraftHead, MtpState};
 use crate::prefetch::ExpertCacheManager;
 use crate::ram_cache::WarmRamExpertCache;
 use crate::tokenizer::GgufTokenizer;
@@ -1146,13 +1146,23 @@ impl Qwen4Model {
         state.ple_token_history.push(token_id);
 
         let ple_info = self.mmap.get_tensor("per_layer_token_embd.weight")?.info.clone();
+        let ple_row_bytes_len = row_byte_size(ple_info.ggml_type, hp.ple_embed_dim)?;
+        let mut stack_row_buf = [0u8; 256];
+        let mut heap_row_buf = Vec::new();
+        let row_buf: &mut [u8] = if ple_row_bytes_len <= stack_row_buf.len() {
+            &mut stack_row_buf[..ple_row_bytes_len]
+        } else {
+            heap_row_buf.resize(ple_row_bytes_len, 0);
+            &mut heap_row_buf
+        };
         let mut emb = vec![0.0_f32; hp.hidden_size];
         for (h_idx, row_idx) in row_indices.into_iter().enumerate() {
-            let row_bytes = self.mmap.row_bytes("per_layer_token_embd.weight", row_idx)?;
+            self.mmap
+                .read_row_into("per_layer_token_embd.weight", row_idx, row_buf)?;
             let start = h_idx * hp.ple_embed_dim;
             dequantize_row(
                 ple_info.ggml_type,
-                row_bytes,
+                row_buf,
                 &mut emb[start..start + hp.ple_embed_dim],
             )?;
         }
@@ -3430,6 +3440,34 @@ impl Qwen4Model {
         cuda: Option<&CudaRuntime>,
         enable_profile: bool,
     ) -> Result<GenerateStats, EngineError> {
+        self.generate_greedy_mtp_with_draft_vocab(
+            prompt,
+            n_predict,
+            trace_path,
+            cache_mgr,
+            warm_ram,
+            cuda,
+            enable_profile,
+            0,
+        )
+    }
+
+    /// Greedy (temperature 0) speculative generation using `blk.40.*` MTP draft
+    /// head with optional draft vocabulary pruning (`mtp_draft_vocab > 0`),
+    /// 2-token batched verification against the full vocabulary, and optional
+    /// `WarmRamExpertCache` / `CudaRuntime` GPU acceleration.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_greedy_mtp_with_draft_vocab(
+        &self,
+        prompt: &str,
+        n_predict: usize,
+        trace_path: Option<&Path>,
+        cache_mgr: Option<&ExpertCacheManager>,
+        warm_ram: Option<&WarmRamExpertCache>,
+        cuda: Option<&CudaRuntime>,
+        enable_profile: bool,
+        mtp_draft_vocab: usize,
+    ) -> Result<GenerateStats, EngineError> {
         let prompt_ids = self.tokenizer.encode(prompt);
         if prompt_ids.is_empty() {
             return Err(EngineError::InvalidShape(
@@ -3439,6 +3477,14 @@ impl Qwen4Model {
 
         let mtp = MtpDraftHead::from_model(self)?;
         let mut mtp_state = MtpState::new(&self.hp, DEFAULT_MAX_CTX);
+        let mut draft_vocab = (mtp_draft_vocab > 0 && mtp_draft_vocab < self.hp.vocab_size)
+            .then(|| {
+                let mut dv = DraftVocabSet::new(mtp_draft_vocab, self.hp.vocab_size);
+                for &id in &prompt_ids {
+                    dv.insert_token(id);
+                }
+                dv
+            });
 
         let mut trace_writer = match trace_path {
             Some(p) => {
@@ -3498,6 +3544,9 @@ impl Qwen4Model {
         if n_predict > 0 {
             let mut t_cur = first_tok;
             generated_ids.push(t_cur);
+            if let Some(ref mut dv) = draft_vocab {
+                dv.insert_token(t_cur);
+            }
             let mut prev_hidden = last_hidden;
             let mut target_pos = prompt_ids.len();
 
@@ -3522,13 +3571,23 @@ impl Qwen4Model {
 
                 // 1. Draft d1 at position (target_pos - 1)
                 let t_mtp = profile.as_ref().map(|_| Instant::now());
-                let d1 = mtp.draft_next_with_cuda(
-                    &prev_hidden,
-                    t_cur,
-                    target_pos - 1,
-                    &mut mtp_state,
-                    cuda,
-                )?;
+                let d1 = match draft_vocab.as_ref() {
+                    Some(dv) => mtp.draft_next_pruned_with_cuda(
+                        &prev_hidden,
+                        t_cur,
+                        target_pos - 1,
+                        &mut mtp_state,
+                        cuda,
+                        dv.as_slice(),
+                    )?,
+                    None => mtp.draft_next_with_cuda(
+                        &prev_hidden,
+                        t_cur,
+                        target_pos - 1,
+                        &mut mtp_state,
+                        cuda,
+                    )?,
+                };
                 if let (Some(p), Some(t)) = (profile.as_mut(), t_mtp) {
                     p.mtp_ms += t.elapsed().as_secs_f64() * 1000.0;
                 }
@@ -3562,12 +3621,18 @@ impl Qwen4Model {
                         }
                     }
                     generated_ids.push(d1);
+                    if let Some(ref mut dv) = draft_vocab {
+                        dv.insert_token(d1);
+                    }
                     decode_steps += 1;
                     if Some(d1) == eos || generated_ids.len() >= n_predict {
                         break;
                     }
 
                     generated_ids.push(y1);
+                    if let Some(ref mut dv) = draft_vocab {
+                        dv.insert_token(y1);
+                    }
                     decode_steps += 1;
                     if Some(y1) == eos || generated_ids.len() >= n_predict {
                         break;
@@ -3587,6 +3652,9 @@ impl Qwen4Model {
                     // Reject d1: roll back target state to exact post-t_cur checkpoint
                     state.restore(&self.hp, &post_tok0_ckpt);
                     generated_ids.push(y0);
+                    if let Some(ref mut dv) = draft_vocab {
+                        dv.insert_token(y0);
+                    }
                     decode_steps += 1;
                     t_cur = y0;
                     prev_hidden = hidden0;
@@ -3644,8 +3712,11 @@ impl Qwen4Model {
     }
 
     /// Stream tokens as UTF-8 text chunks with optional `CudaRuntime` and
-    /// `WarmRamExpertCache` acceleration. Returning `false` from `on_token`
-    /// cancels generation cleanly.
+    /// `WarmRamExpertCache` acceleration. When `temperature <= 1e-6` and the
+    /// `blk.40` MTP head is present, automatically engages MTP speculative
+    /// decoding with `draft_vocab = 8192` + `forward_two_tokens` and emits
+    /// verified tokens immediately to `on_token`. Returning `false` from
+    /// `on_token` cancels generation cleanly.
     pub fn generate_streaming_with_cuda(
         &self,
         prompt: &str,
@@ -3662,6 +3733,219 @@ impl Qwen4Model {
             ));
         }
 
+        if temperature <= 1e-6 {
+            if let Some(mtp) = MtpDraftHead::try_load(&self.mmap) {
+                const STREAMING_MTP_DRAFT_VOCAB: usize = 8192;
+                let mut mtp_state = MtpState::new(&self.hp, DEFAULT_MAX_CTX);
+                let mut draft_vocab = (STREAMING_MTP_DRAFT_VOCAB < self.hp.vocab_size).then(|| {
+                    let mut dv = DraftVocabSet::new(STREAMING_MTP_DRAFT_VOCAB, self.hp.vocab_size);
+                    for &id in &prompt_ids {
+                        dv.insert_token(id);
+                    }
+                    dv
+                });
+                let mut state = KvAndRecurrentState::new(&self.hp, DEFAULT_MAX_CTX);
+
+                let prefill_start = Instant::now();
+                let mut first_tok = 0u32;
+                let mut last_hidden = Vec::new();
+                for (pos, &tok_id) in prompt_ids.iter().enumerate() {
+                    let (tok, hidden) = self.forward_token_greedy_with_hidden(
+                        tok_id,
+                        pos,
+                        &mut state,
+                        None,
+                        pos,
+                        None,
+                        warm_ram,
+                        cuda,
+                        None,
+                    )?;
+                    if pos + 1 < prompt_ids.len() {
+                        mtp.prefill_step_with_cuda(
+                            prompt_ids[pos + 1],
+                            &hidden,
+                            pos,
+                            &mut mtp_state,
+                            cuda,
+                        )?;
+                    }
+                    first_tok = tok;
+                    last_hidden = hidden;
+                }
+                let prefill_secs = prefill_start.elapsed().as_secs_f64();
+
+                let mut generated_ids = Vec::with_capacity(max_tokens);
+                let mut emitted_bytes = 0usize;
+                let eos = self.tokenizer.eos_token_id();
+                let decode_start = Instant::now();
+                let mut decode_steps = 0usize;
+                let mut mtp_drafted = 0usize;
+                let mut mtp_accepted = 0usize;
+
+                let mut emit_verified = |tok: u32,
+                                         generated_ids: &mut Vec<u32>,
+                                         draft_vocab: &mut Option<DraftVocabSet>|
+                 -> bool {
+                    generated_ids.push(tok);
+                    if let Some(ref mut dv) = draft_vocab {
+                        dv.insert_token(tok);
+                    }
+                    let full_text = self.tokenizer.decode(generated_ids);
+                    if full_text.len() > emitted_bytes {
+                        let delta = &full_text[emitted_bytes..];
+                        emitted_bytes = full_text.len();
+                        if !on_token(delta) {
+                            return false;
+                        }
+                    }
+                    true
+                };
+
+                if max_tokens > 0 && Some(first_tok) != eos {
+                    if emit_verified(first_tok, &mut generated_ids, &mut draft_vocab) {
+                        let mut t_cur = first_tok;
+                        let mut prev_hidden = last_hidden;
+                        let mut target_pos = prompt_ids.len();
+
+                        while generated_ids.len() < max_tokens {
+                            if generated_ids.len() + 1 == max_tokens {
+                                let (tok, _hidden) = self.forward_token_greedy_with_hidden(
+                                    t_cur,
+                                    target_pos,
+                                    &mut state,
+                                    None,
+                                    target_pos,
+                                    None,
+                                    warm_ram,
+                                    cuda,
+                                    None,
+                                )?;
+                                decode_steps += 1;
+                                if Some(tok) != eos {
+                                    let _ =
+                                        emit_verified(tok, &mut generated_ids, &mut draft_vocab);
+                                }
+                                break;
+                            }
+
+                            let d1 = match draft_vocab.as_ref() {
+                                Some(dv) => mtp.draft_next_pruned_with_cuda(
+                                    &prev_hidden,
+                                    t_cur,
+                                    target_pos - 1,
+                                    &mut mtp_state,
+                                    cuda,
+                                    dv.as_slice(),
+                                )?,
+                                None => mtp.draft_next_with_cuda(
+                                    &prev_hidden,
+                                    t_cur,
+                                    target_pos - 1,
+                                    &mut mtp_state,
+                                    cuda,
+                                )?,
+                            };
+                            mtp_drafted += 1;
+
+                            let (y0, hidden0, y1, hidden1, post_tok0_ckpt, _, _) = self
+                                .forward_two_tokens_greedy(
+                                    t_cur,
+                                    d1,
+                                    target_pos,
+                                    &mut state,
+                                    false,
+                                    None,
+                                    warm_ram,
+                                    cuda,
+                                    None,
+                                )?;
+
+                            if y0 == d1 {
+                                mtp_accepted += 1;
+                                decode_steps += 1;
+                                if Some(d1) == eos {
+                                    break;
+                                }
+                                if !emit_verified(d1, &mut generated_ids, &mut draft_vocab) {
+                                    break;
+                                }
+                                if generated_ids.len() >= max_tokens {
+                                    break;
+                                }
+
+                                decode_steps += 1;
+                                if Some(y1) == eos {
+                                    break;
+                                }
+                                if !emit_verified(y1, &mut generated_ids, &mut draft_vocab) {
+                                    break;
+                                }
+                                if generated_ids.len() >= max_tokens {
+                                    break;
+                                }
+
+                                mtp.prefill_step_with_cuda(
+                                    d1,
+                                    &hidden0,
+                                    target_pos,
+                                    &mut mtp_state,
+                                    cuda,
+                                )?;
+
+                                t_cur = y1;
+                                prev_hidden = hidden1;
+                                target_pos += 2;
+                            } else {
+                                state.restore(&self.hp, &post_tok0_ckpt);
+                                decode_steps += 1;
+                                if Some(y0) == eos {
+                                    break;
+                                }
+                                if !emit_verified(y0, &mut generated_ids, &mut draft_vocab) {
+                                    break;
+                                }
+                                t_cur = y0;
+                                prev_hidden = hidden0;
+                                target_pos += 1;
+                            }
+                        }
+                    }
+                }
+
+                let decode_secs = decode_start.elapsed().as_secs_f64();
+                let prompt_tok_s = prompt_ids.len() as f64 / prefill_secs.max(1e-9);
+                let decode_tok_s = if decode_steps > 0 {
+                    decode_steps as f64 / decode_secs.max(1e-9)
+                } else if !generated_ids.is_empty() {
+                    generated_ids.len() as f64 / prefill_secs.max(1e-9)
+                } else {
+                    0.0
+                };
+                let mtp_accept_rate = if mtp_drafted > 0 {
+                    mtp_accepted as f64 / mtp_drafted as f64
+                } else {
+                    0.0
+                };
+                let generated_text = self.tokenizer.decode(&generated_ids);
+
+                return Ok(GenerateStats {
+                    prompt_tokens: prompt_ids.len(),
+                    generated_tokens: generated_ids.len(),
+                    prefill_secs,
+                    decode_secs,
+                    prompt_tok_s,
+                    decode_tok_s,
+                    generated_ids,
+                    generated_text,
+                    profile: None,
+                    mtp_drafted,
+                    mtp_accepted,
+                    mtp_accept_rate,
+                });
+            }
+        }
+
         let mut state = KvAndRecurrentState::new(&self.hp, DEFAULT_MAX_CTX);
         let mut rng_state = 0x517C_C1B7_2722_0A95_u64;
 
@@ -3670,7 +3954,7 @@ impl Qwen4Model {
                              state: &mut KvAndRecurrentState,
                              rng: &mut u64|
          -> Result<u32, EngineError> {
-            if temperature <= 0.0 {
+            if temperature <= 1e-6 {
                 let (tok, _) = self.forward_token_greedy_with_hidden(
                     tok_id, pos, state, None, pos, None, warm_ram, cuda, None,
                 )?;

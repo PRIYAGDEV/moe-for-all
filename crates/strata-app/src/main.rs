@@ -8,13 +8,15 @@ mod backend;
 mod hub;
 
 use api_server::{ApiServerHandle, ApiSharedState};
-use backend::{AppCommand, AppEvent, BackendHandle, ChatMessage};
+use backend::{AppCommand, AppEvent, BackendHandle, ChatMessage, ReasoningMode};
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke};
 use hub::{
     curated_catalog, evaluate_fit, format_compact_count, runtime_install_dir, CatalogModel,
     FitLevel, HfModelCard, HfQuantOption, HfSort, HubEvent, HubWorker,
 };
-use qwen4_engine::registry::{AutoLaunchPlan, BackendChoice, HardwareProfile, ModelEntry};
+use qwen4_engine::registry::{
+    AutoLaunchPlan, BackendChoice, HardwareProfile, ModelEntry, ReasoningCapability,
+};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -41,6 +43,7 @@ enum SidebarTab {
 enum MessageSegment<'a> {
     Text(&'a str),
     Code { lang: &'a str, code: &'a str },
+    Think { content: &'a str, closed: bool },
 }
 
 fn split_markdown_blocks(input: &str) -> Vec<MessageSegment<'_>> {
@@ -77,6 +80,83 @@ fn split_markdown_blocks(input: &str) -> Vec<MessageSegment<'_>> {
     segments
 }
 
+fn split_message_segments(input: &str) -> Vec<MessageSegment<'_>> {
+    let mut out = Vec::new();
+    let mut rest = input;
+
+    while let Some(start_idx) = rest.find("<think>") {
+        let before = rest[..start_idx].trim_end_matches(['\r', '\n']);
+        if !before.is_empty() {
+            out.extend(split_markdown_blocks(before));
+        }
+        let after_open = &rest[start_idx + "<think>".len()..];
+        if let Some(end_idx) = after_open.find("</think>") {
+            let content = after_open[..end_idx].trim();
+            out.push(MessageSegment::Think {
+                content,
+                closed: true,
+            });
+            rest = after_open[end_idx + "</think>".len()..].trim_start_matches(['\r', '\n']);
+        } else {
+            out.push(MessageSegment::Think {
+                content: after_open.trim_start_matches(['\r', '\n']),
+                closed: false,
+            });
+            rest = "";
+            break;
+        }
+    }
+
+    if !rest.is_empty() {
+        out.extend(split_markdown_blocks(rest));
+    }
+    out
+}
+
+fn context_usage_summary(used: usize, total: usize) -> (usize, f32) {
+    let left = total.saturating_sub(used);
+    let frac = if total > 0 {
+        (used as f32 / total as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (left, frac)
+}
+
+fn estimate_context_tokens(messages: &[ChatMessage]) -> usize {
+    let total_chars: usize = messages.iter().map(|m| m.content.chars().count()).sum();
+    total_chars / 4
+}
+
+fn format_with_commas(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (idx, ch) in s.chars().rev().enumerate() {
+        if idx > 0 && idx % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+fn preview_html_in_browser(html: &str) -> Result<PathBuf, String> {
+    let path = std::env::temp_dir().join("moe-for-all-preview.html");
+    std::fs::write(&path, html)
+        .map_err(|e| format!("failed to write {}: {}", path.display(), e))?;
+    let path_str = path.to_string_lossy().to_string();
+    let mut cmd = std::process::Command::new("cmd");
+    cmd.args(["/C", "start", "", &path_str]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()
+        .map_err(|e| format!("failed to open HTML preview: {}", e))?;
+    Ok(path)
+}
+
 fn fit_badge_colors(level: FitLevel) -> (&'static str, Color32) {
     match level {
         FitLevel::FitsVram => ("Fits VRAM", SUCCESS),
@@ -103,14 +183,22 @@ struct MoeForAllApp {
 
     backend_choice: BackendChoice,
     ctx_override: usize,
+    max_tokens: usize,
     temperature: f32,
+    reasoning_mode: ReasoningMode,
+    reasoning_cap: ReasoningCapability,
 
     active_model: Option<String>,
     active_backend_label: String,
+    loaded_model_path: Option<PathBuf>,
+    loaded_plan: Option<AutoLaunchPlan>,
+    pending_load: Option<(PathBuf, AutoLaunchPlan)>,
+    ctx_used_tokens: usize,
     status_text: String,
     is_loading: bool,
     is_generating: bool,
     live_tok_s: f64,
+    last_tps: f64,
     streamed_chunks: usize,
     gen_started_at: Option<Instant>,
 
@@ -145,6 +233,7 @@ struct MoeForAllApp {
 impl MoeForAllApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         apply_strata_theme(&cc.egui_ctx);
+        configure_fallback_fonts(&cc.egui_ctx);
         let backend = BackendHandle::start(cc.egui_ctx.clone());
         let hub_worker = HubWorker::new();
         let default_dir = PathBuf::from(r"C:\models");
@@ -180,14 +269,22 @@ impl MoeForAllApp {
             models: Vec::new(),
             selected_idx: None,
             backend_choice: BackendChoice::Auto,
-            ctx_override: 16384,
+            ctx_override: 0,
+            max_tokens: 0,
             temperature: 0.7,
+            reasoning_mode: ReasoningMode::Off,
+            reasoning_cap: ReasoningCapability::None,
             active_model: None,
             active_backend_label: "No Model".to_string(),
+            loaded_model_path: None,
+            loaded_plan: None,
+            pending_load: None,
+            ctx_used_tokens: 0,
             status_text: "Ready — select a GGUF model or browse Model Hub.".to_string(),
             is_loading: false,
             is_generating: false,
             live_tok_s: 0.0,
+            last_tps: 0.0,
             streamed_chunks: 0,
             gen_started_at: None,
             catalog: curated_catalog(),
@@ -258,12 +355,6 @@ impl MoeForAllApp {
                     self.models = list;
                     if !self.models.is_empty() && self.selected_idx.is_none() {
                         self.selected_idx = Some(0);
-                        let plan = AutoLaunchPlan::recommend(
-                            &self.models[0],
-                            &self.hw,
-                            self.backend_choice,
-                        );
-                        self.ctx_override = plan.ctx_len;
                     }
                 }
                 AppEvent::HardwareUpdated(hw) => {
@@ -277,6 +368,7 @@ impl MoeForAllApp {
                     model_name,
                     backend_label,
                     vram_note,
+                    reasoning_cap,
                 } => {
                     {
                         let mut guard = self.api_shared.write().expect("API shared lock poisoned");
@@ -284,10 +376,41 @@ impl MoeForAllApp {
                         guard.turbo_ready = backend_label.starts_with("Turbo");
                         guard.active_backend = backend_label.clone();
                     }
+                    if let Some((path, plan)) = self.pending_load.take() {
+                        self.loaded_model_path = Some(path);
+                        self.loaded_plan = Some(plan);
+                    }
+                    self.reasoning_cap = reasoning_cap;
+                    self.reasoning_mode = match reasoning_cap {
+                        ReasoningCapability::ToggleAndEffort => ReasoningMode::Off,
+                        ReasoningCapability::EffortOnly => ReasoningMode::Medium,
+                        ReasoningCapability::None => ReasoningMode::Off,
+                    };
                     self.active_model = Some(model_name.clone());
                     self.active_backend_label = backend_label;
                     self.status_text = format!("Loaded {} — {}", model_name, vram_note);
                     self.is_loading = false;
+                }
+                AppEvent::ModelUnloaded => {
+                    {
+                        let mut guard = self.api_shared.write().expect("API shared lock poisoned");
+                        guard.active_model = None;
+                        guard.turbo_ready = false;
+                        guard.active_backend.clear();
+                    }
+                    self.active_model = None;
+                    self.active_backend_label = "No Model".to_string();
+                    self.loaded_model_path = None;
+                    self.loaded_plan = None;
+                    self.pending_load = None;
+                    self.reasoning_cap = ReasoningCapability::None;
+                    self.reasoning_mode = ReasoningMode::Off;
+                    self.ctx_used_tokens = 0;
+                    self.is_loading = false;
+                    self.is_generating = false;
+                    self.live_tok_s = 0.0;
+                    self.last_tps = 0.0;
+                    self.gen_started_at = None;
                 }
                 AppEvent::LoadFailed(err) => {
                     {
@@ -295,11 +418,13 @@ impl MoeForAllApp {
                         guard.active_model = None;
                         guard.turbo_ready = false;
                     }
+                    self.pending_load = None;
                     self.is_loading = false;
                     self.status_text = format!("Load error: {}", err);
                 }
                 AppEvent::TokenDelta(delta) => {
                     self.streamed_chunks += 1;
+                    self.ctx_used_tokens = self.ctx_used_tokens.saturating_add(1);
                     if let Some(t0) = self.gen_started_at {
                         let secs = t0.elapsed().as_secs_f64();
                         if self.streamed_chunks >= 2 && secs > 0.05 {
@@ -314,10 +439,19 @@ impl MoeForAllApp {
                         }
                     }
                 }
-                AppEvent::GenerationDone { tokens, tok_s } => {
+                AppEvent::GenerationDone {
+                    tokens,
+                    tok_s,
+                    ctx_used,
+                } => {
                     self.is_generating = false;
                     self.live_tok_s = tok_s;
+                    self.last_tps = tok_s;
                     self.gen_started_at = None;
+                    let fallback_ctx = estimate_context_tokens(&self.messages).max(tokens);
+                    self.ctx_used_tokens = ctx_used
+                        .filter(|&c| c > 0)
+                        .unwrap_or(fallback_ctx);
                     self.status_text = format!("Done ({} tokens @ {:.2} tok/s)", tokens, tok_s);
                 }
                 AppEvent::GenerationFailed(err) => {
@@ -404,10 +538,14 @@ impl MoeForAllApp {
         }
     }
 
+    fn effective_ctx_override(&self) -> Option<usize> {
+        (self.ctx_override > 0).then_some(self.ctx_override)
+    }
+
     fn current_plan(&self) -> Option<AutoLaunchPlan> {
         let model = self.selected_idx.and_then(|i| self.models.get(i))?;
         let mut plan = AutoLaunchPlan::recommend(model, &self.hw, self.backend_choice);
-        plan.ctx_len = self.ctx_override;
+        backend::apply_ctx_override(&mut plan, self.effective_ctx_override());
         Some(plan)
     }
 
@@ -415,17 +553,73 @@ impl MoeForAllApp {
         if let Some(model) = self.models.get(idx).cloned() {
             self.selected_idx = Some(idx);
             let mut plan = AutoLaunchPlan::recommend(&model, &self.hw, self.backend_choice);
-            plan.ctx_len = self.ctx_override;
+            let ctx_override = self.effective_ctx_override();
+            backend::apply_ctx_override(&mut plan, ctx_override);
             let predictor = PathBuf::from(r"traces\m1-predictor.json");
             let predictor_path = predictor.is_file().then_some(predictor);
             self.is_loading = true;
+            self.pending_load = Some((model.path.clone(), plan.clone()));
             self.status_text = format!("Loading {}...", model.name);
             self.backend.send(AppCommand::LoadModel {
                 model,
                 plan,
+                ctx_override,
                 predictor_path,
             });
         }
+    }
+
+    fn trigger_unload(&mut self) {
+        if self.active_model.is_none() && !self.is_loading {
+            return;
+        }
+        self.backend.cancel_generation();
+        self.backend.send(AppCommand::Unload);
+        {
+            let mut guard = self.api_shared.write().expect("API shared lock poisoned");
+            guard.active_model = None;
+            guard.turbo_ready = false;
+            guard.active_backend.clear();
+        }
+        self.is_generating = false;
+        self.is_loading = false;
+        self.active_model = None;
+        self.active_backend_label = "No Model".to_string();
+        self.loaded_model_path = None;
+        self.loaded_plan = None;
+        self.pending_load = None;
+        self.reasoning_cap = ReasoningCapability::None;
+        self.reasoning_mode = ReasoningMode::Off;
+        self.ctx_used_tokens = 0;
+        self.live_tok_s = 0.0;
+        self.last_tps = 0.0;
+        self.gen_started_at = None;
+        self.status_text = "Unloading model...".to_string();
+    }
+
+    fn dispatch_generation(&mut self) {
+        if self.active_model.is_none() {
+            self.status_text = "Load a model from the left sidebar first.".to_string();
+            return;
+        }
+        let request_messages = self.messages.clone();
+        self.ctx_used_tokens = estimate_context_tokens(&request_messages);
+        self.messages.push(ChatMessage {
+            role: "assistant".to_string(),
+            content: String::new(),
+        });
+        self.is_generating = true;
+        self.streamed_chunks = 0;
+        self.live_tok_s = 0.0;
+        self.gen_started_at = None;
+        self.backend.reset_cancel();
+        self.backend.send(AppCommand::Generate {
+            messages: request_messages,
+            max_tokens: self.max_tokens,
+            temperature: self.temperature,
+            reasoning: self.reasoning_mode,
+            reasoning_cap: self.reasoning_cap,
+        });
     }
 
     fn trigger_send(&mut self) {
@@ -442,21 +636,38 @@ impl MoeForAllApp {
             role: "user".to_string(),
             content: text,
         });
-        let request_messages = self.messages.clone();
+        self.dispatch_generation();
+    }
+
+    fn trigger_regenerate(&mut self) {
+        if self.is_generating || self.is_loading || self.active_model.is_none() {
+            return;
+        }
+        if self.messages.last().is_some_and(|m| m.role == "assistant") {
+            self.messages.pop();
+        }
+        if self.messages.is_empty() {
+            return;
+        }
+        self.dispatch_generation();
+    }
+
+    fn trigger_continue(&mut self) {
+        if self.is_generating || self.is_loading || self.active_model.is_none() {
+            return;
+        }
         self.messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: String::new(),
+            role: "user".to_string(),
+            content: "Continue exactly where you left off.".to_string(),
         });
-        self.is_generating = true;
-        self.streamed_chunks = 0;
+        self.dispatch_generation();
+    }
+
+    fn clear_chat(&mut self) {
+        self.messages.clear();
         self.live_tok_s = 0.0;
-        self.gen_started_at = None;
-        self.backend.reset_cancel();
-        self.backend.send(AppCommand::Generate {
-            messages: request_messages,
-            max_tokens: 2048,
-            temperature: self.temperature,
-        });
+        self.last_tps = 0.0;
+        self.ctx_used_tokens = 0;
     }
 
     fn render_fit_badge(ui: &mut egui::Ui, size_bytes: u64, is_moe: bool, hw: &HardwareProfile) {
@@ -509,9 +720,14 @@ impl MoeForAllApp {
                     );
                 }
                 let mut load_clicked: Option<usize> = None;
+                let mut unload_clicked = false;
                 for (idx, m) in self.models.iter().enumerate() {
                     let selected = self.selected_idx == Some(idx);
-                    let border = if selected {
+                    let is_loaded_card = self.active_model.is_some()
+                        && self.loaded_model_path.as_ref() == Some(&m.path);
+                    let border = if is_loaded_card {
+                        Stroke::new(1.5_f32, SUCCESS)
+                    } else if selected {
                         Stroke::new(1.5_f32, ACCENT)
                     } else {
                         Stroke::new(1.0_f32, BORDER_SUBTLE)
@@ -531,9 +747,6 @@ impl MoeForAllApp {
                                 .clicked()
                             {
                                 self.selected_idx = Some(idx);
-                                let plan =
-                                    AutoLaunchPlan::recommend(m, &self.hw, self.backend_choice);
-                                self.ctx_override = plan.ctx_len;
                             }
                             ui.add_space(2.0);
                             ui.horizontal_wrapped(|ui| {
@@ -562,24 +775,46 @@ impl MoeForAllApp {
                                 );
                             });
                             ui.add_space(4.0);
-                            let load_btn = ui.add_enabled(
-                                !self.is_loading && !self.is_generating,
-                                egui::Button::new("Load").fill(ACCENT),
-                            );
-                            if load_btn.clicked() {
-                                load_clicked = Some(idx);
+                            if is_loaded_card {
+                                if ui
+                                    .add_enabled(
+                                        !self.is_loading,
+                                        egui::Button::new(
+                                            RichText::new("Unload").color(Color32::WHITE),
+                                        )
+                                        .fill(DANGER),
+                                    )
+                                    .clicked()
+                                {
+                                    unload_clicked = true;
+                                }
+                            } else {
+                                let load_btn = ui.add_enabled(
+                                    !self.is_loading && !self.is_generating,
+                                    egui::Button::new("Load").fill(ACCENT),
+                                );
+                                if load_btn.clicked() {
+                                    load_clicked = Some(idx);
+                                }
                             }
                         });
                     ui.add_space(6.0);
                 }
-                if let Some(idx) = load_clicked {
+                if unload_clicked {
+                    self.trigger_unload();
+                } else if let Some(idx) = load_clicked {
                     self.trigger_load(idx);
                 }
             });
 
         ui.separator();
-        ui.label(RichText::new("Auto-Profile").strong().size(13.5));
-        if let Some(plan) = self.current_plan() {
+        let (profile_title, shown_plan) = if let Some(active) = &self.loaded_plan {
+            ("Active Loaded Profile", Some(active.clone()))
+        } else {
+            ("Auto-Profile", self.current_plan())
+        };
+        ui.label(RichText::new(profile_title).strong().size(13.5));
+        if let Some(plan) = shown_plan {
             egui::Frame::new()
                 .fill(BG_CARD)
                 .corner_radius(CornerRadius::same(8))
@@ -617,8 +852,7 @@ impl MoeForAllApp {
             )
             .clicked()
         {
-            self.messages.clear();
-            self.live_tok_s = 0.0;
+            self.clear_chat();
         }
     }
 
@@ -1224,13 +1458,37 @@ impl MoeForAllApp {
                 );
             });
 
+        let ctx_label = if self.ctx_override == 0 {
+            match self.current_plan() {
+                Some(p) => format!("Auto ({})", p.ctx_len),
+                None => "Auto".to_string(),
+            }
+        } else {
+            format!("{}", self.ctx_override)
+        };
         egui::ComboBox::from_label("Context")
-            .selected_text(format!("{}", self.ctx_override))
+            .selected_text(ctx_label)
             .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.ctx_override, 0, "Auto");
                 for c in [4096usize, 8192, 16384, 32768] {
                     ui.selectable_value(&mut self.ctx_override, c, format!("{}", c));
                 }
             });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Max Tokens:").size(11.5).color(TEXT_MUTED));
+            for (lbl, val) in [
+                ("Unlimited", 0usize),
+                ("2048", 2048),
+                ("4096", 4096),
+                ("8192", 8192),
+                ("16384", 16384),
+            ] {
+                if ui.selectable_label(self.max_tokens == val, lbl).clicked() {
+                    self.max_tokens = val;
+                }
+            }
+        });
 
         ui.add(
             egui::Slider::new(&mut self.temperature, 0.0..=1.2)
@@ -1257,8 +1515,7 @@ impl MoeForAllApp {
             )
             .clicked()
         {
-            self.messages.clear();
-            self.live_tok_s = 0.0;
+            self.clear_chat();
         }
     }
 }
@@ -1306,6 +1563,26 @@ impl eframe::App for MoeForAllApp {
                             );
                         });
 
+                    if self.active_model.is_some() {
+                        if ui
+                            .add_enabled(
+                                !self.is_loading,
+                                egui::Button::new(
+                                    RichText::new("Unload")
+                                        .size(11.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(DANGER.linear_multiply(0.85))
+                                .corner_radius(CornerRadius::same(8)),
+                            )
+                            .on_hover_text("Unload model and free all VRAM/RAM")
+                            .clicked()
+                        {
+                            self.trigger_unload();
+                        }
+                    }
+
                     let (api_text, api_col) = if self.api_enabled {
                         (format!("API :{}", self.api_port), SUCCESS)
                     } else {
@@ -1349,6 +1626,11 @@ impl eframe::App for MoeForAllApp {
                         } else {
                             TEXT_MUTED
                         };
+                        let shown_tps = if self.is_generating && self.live_tok_s > 0.0 {
+                            self.live_tok_s
+                        } else {
+                            self.last_tps
+                        };
                         egui::Frame::new()
                             .fill(BG_CARD)
                             .corner_radius(CornerRadius::same(10))
@@ -1356,7 +1638,7 @@ impl eframe::App for MoeForAllApp {
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!("{:.1} tok/s", self.live_tok_s))
+                                        RichText::new(format!("{:.1} tok/s", shown_tps))
                                             .strong()
                                             .size(12.0)
                                             .color(tok_color),
@@ -1497,11 +1779,69 @@ impl eframe::App for MoeForAllApp {
                             self.copied_flash_until = None;
                         }
                     }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ctx_total = self
+                            .loaded_plan
+                            .as_ref()
+                            .map(|p| p.ctx_len)
+                            .or_else(|| self.current_plan().map(|p| p.ctx_len))
+                            .unwrap_or_else(|| {
+                                if self.ctx_override > 0 {
+                                    self.ctx_override
+                                } else {
+                                    16384
+                                }
+                            });
+                        let (ctx_left, ctx_frac) =
+                            context_usage_summary(self.ctx_used_tokens, ctx_total);
+                        let ctx_col = if ctx_frac > 0.90 {
+                            DANGER
+                        } else if ctx_frac >= 0.70 {
+                            AMBER
+                        } else {
+                            SUCCESS
+                        };
+                        let ctx_pct = (ctx_frac * 100.0).round() as u32;
+                        egui::Frame::new()
+                            .fill(BG_CARD)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .stroke(Stroke::new(1.0_f32, ctx_col.linear_multiply(0.6)))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "Ctx: {} / {} ({} left • {}%)",
+                                                format_with_commas(self.ctx_used_tokens),
+                                                format_with_commas(ctx_total),
+                                                format_with_commas(ctx_left),
+                                                ctx_pct
+                                            ))
+                                            .size(11.0)
+                                            .color(ctx_col),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                    ui.add(
+                                        egui::ProgressBar::new(ctx_frac)
+                                            .desired_width(56.0)
+                                            .desired_height(6.0)
+                                            .fill(ctx_col),
+                                    );
+                                });
+                            });
+                    });
                 });
                 ui.add_space(6.0);
 
                 let composer_height = 104.0;
                 let chat_height = (ui.available_height() - composer_height - 12.0).max(160.0);
+                let mut regen_requested = false;
+                let mut continue_requested = false;
+                let mut preview_html: Option<String> = None;
+                let msg_count = self.messages.len();
 
                 egui::ScrollArea::vertical()
                     .id_salt("chat_scroll")
@@ -1529,8 +1869,9 @@ impl eframe::App for MoeForAllApp {
                             });
                         }
 
-                        for msg in &self.messages {
+                        for (msg_idx, msg) in self.messages.iter().enumerate() {
                             let is_user = msg.role == "user";
+                            let is_last_assistant = !is_user && msg_idx + 1 == msg_count;
                             let card_fill = if is_user {
                                 Color32::from_rgb(0x17, 0x25, 0x54)
                             } else {
@@ -1544,21 +1885,94 @@ impl eframe::App for MoeForAllApp {
                                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(role_label)
-                                            .strong()
-                                            .size(12.0)
-                                            .color(if is_user {
-                                                Color32::LIGHT_BLUE
-                                            } else {
-                                                ACCENT
-                                            }),
-                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(role_label)
+                                                .strong()
+                                                .size(12.0)
+                                                .color(if is_user {
+                                                    Color32::LIGHT_BLUE
+                                                } else {
+                                                    ACCENT
+                                                }),
+                                        );
+                                        if !is_user {
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    let can_act = !self.is_generating
+                                                        && !self.is_loading
+                                                        && self.active_model.is_some();
+                                                    if is_last_assistant {
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_act,
+                                                                egui::Button::new("Continue").small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            continue_requested = true;
+                                                        }
+                                                        if ui
+                                                            .add_enabled(
+                                                                can_act,
+                                                                egui::Button::new("Regenerate")
+                                                                    .small(),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            regen_requested = true;
+                                                        }
+                                                    }
+                                                    if ui.small_button("Copy").clicked() {
+                                                        ui.ctx().copy_text(msg.content.clone());
+                                                        self.copied_flash_until = Some(
+                                                            Instant::now()
+                                                                + std::time::Duration::from_secs(2),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        }
+                                    });
                                     ui.add_space(4.0);
-                                    for seg in split_markdown_blocks(&msg.content) {
+                                    for (seg_idx, seg) in
+                                        split_message_segments(&msg.content).into_iter().enumerate()
+                                    {
                                         match seg {
                                             MessageSegment::Text(txt) => {
                                                 ui.label(RichText::new(txt).size(14.0));
+                                            }
+                                            MessageSegment::Think { content, closed } => {
+                                                let header = if closed {
+                                                    "Thinking..."
+                                                } else {
+                                                    "Thinking (streaming)..."
+                                                };
+                                                egui::CollapsingHeader::new(
+                                                    RichText::new(header)
+                                                        .size(12.0)
+                                                        .italics()
+                                                        .color(TEXT_MUTED),
+                                                )
+                                                .id_salt(("think_block", msg_idx, seg_idx))
+                                                .default_open(false)
+                                                .show(ui, |ui| {
+                                                    egui::Frame::new()
+                                                        .fill(BG_CODE)
+                                                        .corner_radius(CornerRadius::same(6))
+                                                        .inner_margin(egui::Margin::same(8))
+                                                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                                        .show(ui, |ui| {
+                                                            ui.set_width(ui.available_width());
+                                                            ui.label(
+                                                                RichText::new(content)
+                                                                    .size(12.5)
+                                                                    .color(TEXT_MUTED),
+                                                            );
+                                                        });
+                                                });
+                                                ui.add_space(4.0);
                                             }
                                             MessageSegment::Code { lang, code } => {
                                                 egui::Frame::new()
@@ -1594,6 +2008,19 @@ impl eframe::App for MoeForAllApp {
                                                                                 + std::time::Duration::from_secs(2),
                                                                         );
                                                                     }
+                                                                    if (lang
+                                                                        .eq_ignore_ascii_case("html")
+                                                                        || lang
+                                                                            .eq_ignore_ascii_case("htm"))
+                                                                        && ui
+                                                                            .small_button(
+                                                                                "Preview HTML",
+                                                                            )
+                                                                            .clicked()
+                                                                    {
+                                                                        preview_html =
+                                                                            Some(code.to_string());
+                                                                    }
                                                                 },
                                                             );
                                                         });
@@ -1616,6 +2043,22 @@ impl eframe::App for MoeForAllApp {
                         }
                     });
 
+                if let Some(html) = preview_html {
+                    match preview_html_in_browser(&html) {
+                        Ok(p) => {
+                            self.status_text = format!("Opened HTML preview: {}", p.display());
+                        }
+                        Err(e) => {
+                            self.status_text = e;
+                        }
+                    }
+                }
+                if regen_requested {
+                    self.trigger_regenerate();
+                } else if continue_requested {
+                    self.trigger_continue();
+                }
+
                 ui.add_space(8.0);
                 egui::Frame::new()
                     .fill(BG_PANEL)
@@ -1632,7 +2075,12 @@ impl eframe::App for MoeForAllApp {
                             });
 
                         ui.horizontal(|ui| {
-                            let input_w = (ui.available_width() - 108.0).max(200.0);
+                            let controls_w = match self.reasoning_cap {
+                                ReasoningCapability::ToggleAndEffort => 182.0,
+                                ReasoningCapability::EffortOnly => 150.0,
+                                ReasoningCapability::None => 108.0,
+                            };
+                            let input_w = (ui.available_width() - controls_w).max(200.0);
                             ui.add_sized(
                                 [input_w, 72.0],
                                 egui::TextEdit::multiline(&mut self.composer)
@@ -1672,6 +2120,64 @@ impl eframe::App for MoeForAllApp {
                                 {
                                     send_now = true;
                                 }
+
+                                ui.add_space(4.0);
+                                match self.reasoning_cap {
+                                    ReasoningCapability::ToggleAndEffort => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Think:")
+                                                    .size(10.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            for (lbl, mode) in [
+                                                ("Off", ReasoningMode::Off),
+                                                ("Low", ReasoningMode::Low),
+                                                ("Med", ReasoningMode::Medium),
+                                                ("High", ReasoningMode::High),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.reasoning_mode == mode,
+                                                        RichText::new(lbl).size(10.5),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.reasoning_mode = mode;
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ReasoningCapability::EffortOnly => {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("Effort:")
+                                                    .size(10.5)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            for (lbl, mode) in [
+                                                ("Low", ReasoningMode::Low),
+                                                ("Med", ReasoningMode::Medium),
+                                                ("High", ReasoningMode::High),
+                                            ] {
+                                                if ui
+                                                    .selectable_label(
+                                                        self.reasoning_mode == mode,
+                                                        RichText::new(lbl).size(10.5),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.reasoning_mode = mode;
+                                                }
+                                            }
+                                        });
+                                    }
+                                    ReasoningCapability::None => {
+                                        ui.label(
+                                            RichText::new("Standard").size(10.5).color(TEXT_MUTED),
+                                        );
+                                    }
+                                }
                             });
                         });
 
@@ -1681,6 +2187,36 @@ impl eframe::App for MoeForAllApp {
                     });
             });
     }
+}
+
+fn configure_fallback_fonts(ctx: &egui::Context) {
+    let fonts = build_windows_fallback_fonts(&[
+        ("win_segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+        ("win_msyh", r"C:\Windows\Fonts\msyh.ttc"),
+    ]);
+    ctx.set_fonts(fonts);
+}
+
+fn build_windows_fallback_fonts(candidates: &[(&str, &str)]) -> egui::FontDefinitions {
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, path) in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert((*name).to_string(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .push((*name).to_string());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push((*name).to_string());
+        }
+    }
+    fonts
 }
 
 fn apply_strata_theme(ctx: &egui::Context) {
@@ -1921,6 +2457,49 @@ mod tests {
     }
 
     #[test]
+    fn split_message_segments_handles_think_blocks_and_code() {
+        let msg = "<think>\nStep 1\nStep 2\n</think>\nHere is the game:\n```html\n<h1>Hi</h1>\n```";
+        let segs = split_message_segments(msg);
+        assert_eq!(
+            segs,
+            vec![
+                MessageSegment::Think {
+                    content: "Step 1\nStep 2",
+                    closed: true,
+                },
+                MessageSegment::Text("Here is the game:\n"),
+                MessageSegment::Code {
+                    lang: "html",
+                    code: "<h1>Hi</h1>",
+                },
+            ]
+        );
+
+        let streaming = "<think>\nThinking in progress...";
+        assert_eq!(
+            split_message_segments(streaming),
+            vec![MessageSegment::Think {
+                content: "Thinking in progress...",
+                closed: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn context_usage_summary_computes_left_and_fraction() {
+        let (left, frac) = context_usage_summary(2140, 16384);
+        assert_eq!(left, 14244);
+        assert!((frac - (2140.0 / 16384.0)).abs() < 1e-6);
+
+        let (left_over, frac_over) = context_usage_summary(20000, 16384);
+        assert_eq!(left_over, 0);
+        assert_eq!(frac_over, 1.0);
+
+        assert_eq!(format_with_commas(2140), "2,140");
+        assert_eq!(format_with_commas(16384), "16,384");
+    }
+
+    #[test]
     fn app_icon_and_ico_generation_are_valid() {
         let icon = build_app_icon_data();
         assert_eq!(icon.width, 64);
@@ -1944,5 +2523,27 @@ mod tests {
         }
         std::fs::write(&ico_path, &ico).unwrap();
         assert!(ico_path.is_file());
+    }
+
+    #[test]
+    fn windows_fallback_fonts_registers_existing_fonts_in_both_families() {
+        let fonts = build_windows_fallback_fonts(&[
+            ("win_segoe_emoji", r"C:\Windows\Fonts\seguiemj.ttf"),
+            ("win_msyh", r"C:\Windows\Fonts\msyh.ttc"),
+        ]);
+        if std::path::Path::new(r"C:\Windows\Fonts\seguiemj.ttf").is_file() {
+            assert!(fonts.font_data.contains_key("win_segoe_emoji"));
+            assert!(fonts.families[&egui::FontFamily::Proportional]
+                .contains(&"win_segoe_emoji".to_string()));
+            assert!(fonts.families[&egui::FontFamily::Monospace]
+                .contains(&"win_segoe_emoji".to_string()));
+        }
+        if std::path::Path::new(r"C:\Windows\Fonts\msyh.ttc").is_file() {
+            assert!(fonts.font_data.contains_key("win_msyh"));
+            assert!(fonts.families[&egui::FontFamily::Proportional]
+                .contains(&"win_msyh".to_string()));
+            assert!(fonts.families[&egui::FontFamily::Monospace]
+                .contains(&"win_msyh".to_string()));
+        }
     }
 }

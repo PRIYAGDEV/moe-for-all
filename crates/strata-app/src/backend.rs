@@ -9,7 +9,10 @@ use eframe::egui;
 use qwen4_core::predictor::ExpertTransitionPredictor;
 use qwen4_engine::llama_arch::LlamaArchModel;
 use qwen4_engine::model::Qwen4Model;
-use qwen4_engine::registry::{AutoLaunchPlan, BackendChoice, HardwareProfile, ModelEntry};
+use qwen4_engine::mtp::MtpDraftHead;
+use qwen4_engine::registry::{
+    AutoLaunchPlan, BackendChoice, HardwareProfile, ModelEntry, ReasoningCapability,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
@@ -36,6 +39,25 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// User-selected reasoning / thinking mode for models that support it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningMode {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningMode {
+    pub fn effort_str(self) -> &'static str {
+        match self {
+            ReasoningMode::Off | ReasoningMode::Low => "low",
+            ReasoningMode::Medium => "medium",
+            ReasoningMode::High => "high",
+        }
+    }
+}
+
 /// Commands dispatched from the `egui` UI thread to the background worker.
 #[derive(Debug, Clone)]
 pub enum AppCommand {
@@ -43,12 +65,16 @@ pub enum AppCommand {
     LoadModel {
         model: ModelEntry,
         plan: AutoLaunchPlan,
+        ctx_override: Option<usize>,
         predictor_path: Option<PathBuf>,
     },
+    Unload,
     Generate {
         messages: Vec<ChatMessage>,
         max_tokens: usize,
         temperature: f32,
+        reasoning: ReasoningMode,
+        reasoning_cap: ReasoningCapability,
     },
     Shutdown,
 }
@@ -63,10 +89,16 @@ pub enum AppEvent {
         model_name: String,
         backend_label: String,
         vram_note: String,
+        reasoning_cap: ReasoningCapability,
     },
+    ModelUnloaded,
     LoadFailed(String),
     TokenDelta(String),
-    GenerationDone { tokens: usize, tok_s: f64 },
+    GenerationDone {
+        tokens: usize,
+        tok_s: f64,
+        ctx_used: Option<usize>,
+    },
     GenerationFailed(String),
 }
 
@@ -109,14 +141,23 @@ enum LoadedBackend {
         model: Qwen4Model,
         #[cfg(feature = "cuda")]
         cuda: Option<CudaRuntime>,
+        ctx_len: usize,
     },
     PureRustLlama {
         model: LlamaArchModel,
+        ctx_len: usize,
     },
 }
 
-/// Parse one OpenAI-compatible SSE `data: {...}` line into its text delta.
-pub fn parse_sse_delta(line: &str) -> Option<String> {
+/// Typed delta extracted from an OpenAI-compatible SSE `data: {...}` chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SseDelta {
+    Content(String),
+    Reasoning(String),
+}
+
+/// Parse one OpenAI-compatible SSE `data: {...}` line into a typed content or reasoning delta.
+pub fn parse_sse_delta_typed(line: &str) -> Option<SseDelta> {
     let trimmed = line.trim();
     let payload = trimmed.strip_prefix("data:")?.trim();
     if payload.is_empty() || payload == "[DONE]" {
@@ -128,10 +169,62 @@ pub fn parse_sse_delta(line: &str) -> Option<String> {
     let delta = first.get("delta")?;
     if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
         if !content.is_empty() {
-            return Some(content.to_string());
+            return Some(SseDelta::Content(content.to_string()));
+        }
+    }
+    if let Some(reasoning) = delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))
+        .and_then(|v| v.as_str())
+    {
+        if !reasoning.is_empty() {
+            return Some(SseDelta::Reasoning(reasoning.to_string()));
         }
     }
     None
+}
+
+/// Parse one OpenAI-compatible SSE `data: {...}` line into its text delta
+/// (checking `delta.content` and `delta.reasoning_content`).
+pub fn parse_sse_delta(line: &str) -> Option<String> {
+    match parse_sse_delta_typed(line) {
+        Some(SseDelta::Content(s)) | Some(SseDelta::Reasoning(s)) => Some(s),
+        None => None,
+    }
+}
+
+/// Attach model-appropriate `chat_template_kwargs` / `reasoning_effort` fields
+/// to a `llama-server` `/v1/chat/completions` JSON request body.
+pub fn apply_reasoning_params(
+    body: &mut serde_json::Value,
+    reasoning: ReasoningMode,
+    cap: ReasoningCapability,
+) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    match cap {
+        ReasoningCapability::ToggleAndEffort => {
+            let enabled = reasoning != ReasoningMode::Off;
+            obj.insert(
+                "chat_template_kwargs".to_string(),
+                serde_json::json!({ "enable_thinking": enabled }),
+            );
+            if enabled {
+                obj.insert(
+                    "reasoning_effort".to_string(),
+                    serde_json::json!(reasoning.effort_str()),
+                );
+            }
+        }
+        ReasoningCapability::EffortOnly => {
+            obj.insert(
+                "reasoning_effort".to_string(),
+                serde_json::json!(reasoning.effort_str()),
+            );
+        }
+        ReasoningCapability::None => {}
+    }
 }
 
 /// Extract `(predicted_n, predicted_per_second)` from a final `llama-server`
@@ -153,6 +246,87 @@ pub fn parse_sse_timings(line: &str) -> Option<(usize, f64)> {
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
     Some((n, tps))
+}
+
+/// Apply an explicit user context window override (`Some(ctx)` with `ctx > 0`)
+/// to both `plan.ctx_len` and `plan.reason` so `llama-server -c` and UI banners
+/// always reflect the active context size.
+pub fn apply_ctx_override(plan: &mut AutoLaunchPlan, ctx_override: Option<usize>) {
+    if let Some(ctx) = ctx_override.filter(|&c| c > 0) {
+        let old_tag = format!("ctx={}", plan.ctx_len);
+        let new_tag = format!("ctx={}", ctx);
+        if plan.reason.contains(&old_tag) {
+            plan.reason = plan.reason.replace(&old_tag, &new_tag);
+        } else {
+            plan.reason = format!("{} (ctx={})", plan.reason, ctx);
+        }
+        plan.ctx_len = ctx;
+    }
+}
+
+/// Finalize `(tokens, tok_s, ctx_used)` with non-zero fallbacks when `llama-server`
+/// or a pure-Rust backend omits `timings`/`usage` on short or 1-chunk replies.
+pub fn finalize_generation_metrics(
+    messages: &[ChatMessage],
+    generated_chars: usize,
+    tokens_generated: usize,
+    reported_tps: f64,
+    reported_ctx_used: Option<usize>,
+    elapsed: Duration,
+) -> (usize, f64, usize) {
+    let tok_s = if reported_tps > 0.0 && reported_tps.is_finite() {
+        reported_tps
+    } else {
+        tokens_generated.max(1) as f64 / elapsed.as_secs_f64().max(0.05)
+    };
+    let total_chars: usize = messages
+        .iter()
+        .map(|m| m.content.chars().count())
+        .sum::<usize>()
+        + generated_chars;
+    let fallback_ctx = (total_chars / 4).max(tokens_generated);
+    let ctx_used = reported_ctx_used
+        .filter(|&c| c > 0)
+        .unwrap_or(fallback_ctx);
+    (tokens_generated, tok_s, ctx_used)
+}
+
+/// Extract total context tokens used (`timings.prompt_n + timings.predicted_n` or
+/// `usage.total_tokens`) from an SSE JSON chunk when reported by `llama-server`.
+pub fn parse_sse_context_usage(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    let payload = trimmed.strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(payload).ok()?;
+    if let Some(timings) = val.get("timings") {
+        let prompt_n = timings.get("prompt_n").and_then(|v| v.as_u64());
+        let pred_n = timings.get("predicted_n").and_then(|v| v.as_u64());
+        if let (Some(p), Some(g)) = (prompt_n, pred_n) {
+            let total = (p + g) as usize;
+            if total > 0 {
+                return Some(total);
+            }
+        }
+    }
+    if let Some(usage) = val.get("usage") {
+        if let Some(total) = usage.get("total_tokens").and_then(|v| v.as_u64()) {
+            if total > 0 {
+                return Some(total as usize);
+            }
+        }
+        if let (Some(p), Some(c)) = (
+            usage.get("prompt_tokens").and_then(|v| v.as_u64()),
+            usage.get("completion_tokens").and_then(|v| v.as_u64()),
+        ) {
+            let total = (p + c) as usize;
+            if total > 0 {
+                return Some(total);
+            }
+        }
+    }
+    None
 }
 
 /// Format multi-turn `messages` into a model-appropriate chat prompt for
@@ -350,11 +524,32 @@ fn run_worker(
                     },
                 );
             }
+            AppCommand::Unload => {
+                cancel_flag.store(true, Ordering::Relaxed);
+                loaded = LoadedBackend::None;
+                server_child.kill_existing();
+                emit(&event_tx, &ctx, AppEvent::ModelUnloaded);
+                emit(
+                    &event_tx,
+                    &ctx,
+                    AppEvent::HardwareUpdated(HardwareProfile::detect()),
+                );
+                emit(
+                    &event_tx,
+                    &ctx,
+                    AppEvent::StatusChanged {
+                        message: "Model unloaded — VRAM and RAM freed.".to_string(),
+                        busy: false,
+                    },
+                );
+            }
             AppCommand::LoadModel {
                 model,
-                plan,
+                mut plan,
+                ctx_override,
                 predictor_path,
             } => {
+                apply_ctx_override(&mut plan, ctx_override);
                 cancel_flag.store(false, Ordering::Relaxed);
                 loaded = LoadedBackend::None;
                 server_child.kill_existing();
@@ -369,6 +564,7 @@ fn run_worker(
                     },
                 );
 
+                let reasoning_cap = model.reasoning_capability();
                 match plan.effective_backend {
                     BackendChoice::TurboLlamaCpp | BackendChoice::Auto => {
                         match launch_turbo_server(
@@ -388,6 +584,7 @@ fn run_worker(
                                         model_name: model.name,
                                         backend_label: "Turbo llama.cpp".to_string(),
                                         vram_note: plan.reason,
+                                        reasoning_cap,
                                     },
                                 );
                             }
@@ -409,6 +606,7 @@ fn run_worker(
                                         model_name: model.name,
                                         backend_label: label,
                                         vram_note: plan.reason,
+                                        reasoning_cap,
                                     },
                                 );
                             }
@@ -427,6 +625,7 @@ fn run_worker(
                                         model_name: model.name,
                                         backend_label: label,
                                         vram_note: plan.reason,
+                                        reasoning_cap,
                                     },
                                 );
                             }
@@ -439,6 +638,8 @@ fn run_worker(
                 messages,
                 max_tokens,
                 temperature,
+                reasoning,
+                reasoning_cap,
             } => {
                 cancel_flag.store(false, Ordering::Relaxed);
                 match &loaded {
@@ -455,12 +656,22 @@ fn run_worker(
                             &messages,
                             max_tokens,
                             temperature,
+                            reasoning,
+                            reasoning_cap,
                             &cancel_flag,
                             &event_tx,
                             &ctx,
                         ) {
-                            Ok((tokens, tok_s)) => {
-                                emit(&event_tx, &ctx, AppEvent::GenerationDone { tokens, tok_s });
+                            Ok((tokens, tok_s, ctx_used)) => {
+                                emit(
+                                    &event_tx,
+                                    &ctx,
+                                    AppEvent::GenerationDone {
+                                        tokens,
+                                        tok_s,
+                                        ctx_used,
+                                    },
+                                );
                             }
                             Err(e) => {
                                 emit(&event_tx, &ctx, AppEvent::GenerationFailed(e));
@@ -471,41 +682,48 @@ fn run_worker(
                         model,
                         #[cfg(feature = "cuda")]
                         cuda,
+                        ctx_len,
                     } => {
                         let prompt = format_chat_prompt(&messages, &active_arch);
+                        let eff_max = if max_tokens == 0 { *ctx_len } else { max_tokens };
                         let t0 = Instant::now();
                         let mut tokens = 0usize;
+                        let mut generated_chars = 0usize;
                         let cb = |chunk: &str| -> bool {
                             tokens += 1;
+                            generated_chars += chunk.chars().count();
                             emit(&event_tx, &ctx, AppEvent::TokenDelta(chunk.to_string()));
                             !cancel_flag.load(Ordering::Relaxed)
                         };
                         #[cfg(feature = "cuda")]
                         let res = model.generate_streaming_with_cuda(
                             &prompt,
-                            max_tokens,
+                            eff_max,
                             temperature,
                             None,
                             cuda.as_ref(),
                             cb,
                         );
                         #[cfg(not(feature = "cuda"))]
-                        let res = model.generate_streaming(&prompt, max_tokens, temperature, cb);
+                        let res = model.generate_streaming(&prompt, eff_max, temperature, cb);
 
                         match res {
                             Ok(stats) => {
-                                let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
-                                let tok_s = if stats.decode_tok_s > 0.0 {
-                                    stats.decode_tok_s
-                                } else {
-                                    tokens as f64 / elapsed
-                                };
+                                let (out_tokens, tok_s, ctx_used) = finalize_generation_metrics(
+                                    &messages,
+                                    generated_chars,
+                                    stats.generated_tokens.max(tokens),
+                                    stats.decode_tok_s,
+                                    Some(stats.prompt_tokens + stats.generated_tokens),
+                                    t0.elapsed(),
+                                );
                                 emit(
                                     &event_tx,
                                     &ctx,
                                     AppEvent::GenerationDone {
-                                        tokens: stats.generated_tokens,
+                                        tokens: out_tokens,
                                         tok_s,
+                                        ctx_used: Some(ctx_used),
                                     },
                                 );
                             }
@@ -514,22 +732,35 @@ fn run_worker(
                             }
                         }
                     }
-                    LoadedBackend::PureRustLlama { model } => {
+                    LoadedBackend::PureRustLlama { model, ctx_len } => {
                         let prompt = format_chat_prompt(&messages, &active_arch);
+                        let eff_max = if max_tokens == 0 { *ctx_len } else { max_tokens };
+                        let t0 = Instant::now();
                         let mut tokens = 0usize;
-                        let res = model.generate_streaming(&prompt, max_tokens, temperature, |chunk| {
+                        let mut generated_chars = 0usize;
+                        let res = model.generate_streaming(&prompt, eff_max, temperature, |chunk| {
                             tokens += 1;
+                            generated_chars += chunk.chars().count();
                             emit(&event_tx, &ctx, AppEvent::TokenDelta(chunk.to_string()));
                             !cancel_flag.load(Ordering::Relaxed)
                         });
                         match res {
                             Ok(stats) => {
+                                let (out_tokens, tok_s, ctx_used) = finalize_generation_metrics(
+                                    &messages,
+                                    generated_chars,
+                                    stats.generated_tokens.max(tokens),
+                                    stats.decode_tok_s,
+                                    Some(stats.prompt_tokens + stats.generated_tokens),
+                                    t0.elapsed(),
+                                );
                                 emit(
                                     &event_tx,
                                     &ctx,
                                     AppEvent::GenerationDone {
-                                        tokens: stats.generated_tokens.max(tokens),
-                                        tok_s: stats.decode_tok_s,
+                                        tokens: out_tokens,
+                                        tok_s,
+                                        ctx_used: Some(ctx_used),
                                     },
                                 );
                             }
@@ -552,6 +783,7 @@ fn load_pure_rust_model(
 ) -> Result<(LoadedBackend, String), String> {
     if model.architecture == "qwen4exp" {
         let qwen = Qwen4Model::load(&model.path).map_err(|e| e.to_string())?;
+        let has_mtp = MtpDraftHead::try_load(&qwen.mmap).is_some();
         #[cfg(feature = "cuda")]
         if use_cuda {
             let pred = predictor_path
@@ -575,29 +807,47 @@ fn load_pure_rust_model(
                 slots,
             )
             .map_err(|e| e.to_string())?;
+            let label = if has_mtp {
+                "Pure Rust CUDA (Qwen4 + MTP)".to_string()
+            } else {
+                "Pure Rust CUDA (Qwen4)".to_string()
+            };
             return Ok((
                 LoadedBackend::PureRustQwen4 {
                     model: qwen,
                     cuda: Some(cuda),
+                    ctx_len: plan.ctx_len.max(512),
                 },
-                "Pure Rust CUDA (Qwen4)".to_string(),
+                label,
             ));
         }
         #[cfg(not(feature = "cuda"))]
-        let _ = (use_cuda, predictor_path, plan);
+        let _ = (use_cuda, predictor_path);
+        let label = if has_mtp {
+            "Pure Rust CPU (Qwen4 + MTP)".to_string()
+        } else {
+            "Pure Rust CPU (Qwen4)".to_string()
+        };
         Ok((
             LoadedBackend::PureRustQwen4 {
                 model: qwen,
                 #[cfg(feature = "cuda")]
                 cuda: None,
+                ctx_len: plan.ctx_len.max(512),
             },
-            "Pure Rust CPU (Qwen4)".to_string(),
+            label,
         ))
     } else {
-        let _ = (use_cuda, predictor_path, plan);
+        let _ = (use_cuda, predictor_path);
         let llama = LlamaArchModel::load(&model.path).map_err(|e| e.to_string())?;
         let label = format!("Pure Rust CPU ({})", model.architecture);
-        Ok((LoadedBackend::PureRustLlama { model: llama }, label))
+        Ok((
+            LoadedBackend::PureRustLlama {
+                model: llama,
+                ctx_len: plan.ctx_len.max(512),
+            },
+            label,
+        ))
     }
 }
 
@@ -701,26 +951,35 @@ fn launch_turbo_server(
     Err("Timed out waiting for llama-server /health after 180s".to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_turbo_chat(
     model_name: &str,
     messages: &[ChatMessage],
     max_tokens: usize,
     temperature: f32,
+    reasoning: ReasoningMode,
+    reasoning_cap: ReasoningCapability,
     cancel_flag: &AtomicBool,
     event_tx: &Sender<AppEvent>,
     ctx: &egui::Context,
-) -> Result<(usize, f64), String> {
+) -> Result<(usize, f64, Option<usize>), String> {
     let url = format!(
         "http://{}:{}/v1/chat/completions",
         LLAMA_SERVER_HOST, LLAMA_SERVER_PORT
     );
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model_name,
         "messages": messages,
         "stream": true,
+        "stream_options": { "include_usage": true },
         "temperature": temperature,
-        "max_tokens": max_tokens,
     });
+    if max_tokens > 0 {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
+        }
+    }
+    apply_reasoning_params(&mut body, reasoning, reasoning_cap);
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
@@ -729,6 +988,7 @@ fn stream_turbo_chat(
 
     let payload = serde_json::to_string(&body)
         .map_err(|e| format!("failed to serialize chat request: {}", e))?;
+    let req_start = Instant::now();
     let resp = agent
         .post(&url)
         .set("Content-Type", "application/json")
@@ -738,8 +998,11 @@ fn stream_turbo_chat(
     let mut reader = BufReader::new(resp.into_reader());
     let mut line = String::new();
     let mut tokens = 0usize;
+    let mut generated_chars = 0usize;
     let mut first_token_at: Option<Instant> = None;
     let mut reported_timings: Option<(usize, f64)> = None;
+    let mut reported_ctx_used: Option<usize> = None;
+    let mut in_reasoning = false;
 
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -758,24 +1021,70 @@ fn stream_turbo_chat(
         if let Some((pred_n, pred_tps)) = parse_sse_timings(&line) {
             reported_timings = Some((pred_n, pred_tps));
         }
-        if let Some(delta) = parse_sse_delta(&line) {
-            if first_token_at.is_none() {
-                first_token_at = Some(Instant::now());
+        if let Some(ctx_used) = parse_sse_context_usage(&line) {
+            reported_ctx_used = Some(ctx_used);
+        }
+        match parse_sse_delta_typed(&line) {
+            Some(SseDelta::Reasoning(r)) => {
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
+                tokens += 1;
+                generated_chars += r.chars().count();
+                if !in_reasoning {
+                    in_reasoning = true;
+                    emit(event_tx, ctx, AppEvent::TokenDelta(format!("<think>{}", r)));
+                } else {
+                    emit(event_tx, ctx, AppEvent::TokenDelta(r));
+                }
             }
-            tokens += 1;
-            emit(event_tx, ctx, AppEvent::TokenDelta(delta));
+            Some(SseDelta::Content(c)) => {
+                if first_token_at.is_none() {
+                    first_token_at = Some(Instant::now());
+                }
+                tokens += 1;
+                generated_chars += c.chars().count();
+                if in_reasoning {
+                    in_reasoning = false;
+                    emit(event_tx, ctx, AppEvent::TokenDelta(format!("</think>\n{}", c)));
+                } else {
+                    emit(event_tx, ctx, AppEvent::TokenDelta(c));
+                }
+            }
+            None => {}
         }
     }
-
-    if let Some((pred_n, pred_tps)) = reported_timings {
-        return Ok((pred_n.max(tokens), pred_tps));
+    if in_reasoning {
+        emit(event_tx, ctx, AppEvent::TokenDelta("</think>\n".to_string()));
     }
-    let decode_secs = first_token_at
-        .map(|t| t.elapsed().as_secs_f64())
-        .unwrap_or(0.0)
-        .max(1e-6);
-    let decode_tokens = tokens.saturating_sub(1).max(if tokens > 0 { 1 } else { 0 });
-    Ok((tokens, decode_tokens as f64 / decode_secs))
+
+    let (final_tokens, reported_tps) = match reported_timings {
+        Some((pred_n, pred_tps)) => (pred_n.max(tokens), pred_tps),
+        None => {
+            if tokens >= 2 {
+                let decode_secs = first_token_at
+                    .map(|t| t.elapsed().as_secs_f64())
+                    .unwrap_or_else(|| req_start.elapsed().as_secs_f64())
+                    .max(0.05);
+                (tokens, (tokens - 1) as f64 / decode_secs)
+            } else {
+                (tokens, 0.0)
+            }
+        }
+    };
+    let elapsed = first_token_at
+        .filter(|_| tokens >= 2)
+        .map(|t| t.elapsed())
+        .unwrap_or_else(|| req_start.elapsed());
+    let (out_tokens, out_tps, out_ctx) = finalize_generation_metrics(
+        messages,
+        generated_chars,
+        final_tokens,
+        reported_tps,
+        reported_ctx_used,
+        elapsed,
+    );
+    Ok((out_tokens, out_tps, Some(out_ctx)))
 }
 
 #[cfg(test)]
@@ -787,6 +1096,14 @@ mod tests {
         let valid = r#"data: {"id":"1","choices":[{"index":0,"delta":{"content":"Hello"}}]}"#;
         assert_eq!(parse_sse_delta(valid), Some("Hello".to_string()));
 
+        let reasoning =
+            r#"data: {"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"Step 1"}}]}"#;
+        assert_eq!(
+            parse_sse_delta_typed(reasoning),
+            Some(SseDelta::Reasoning("Step 1".to_string()))
+        );
+        assert_eq!(parse_sse_delta(reasoning), Some("Step 1".to_string()));
+
         let role_only = r#"data: {"id":"1","choices":[{"index":0,"delta":{"role":"assistant"}}]}"#;
         assert_eq!(parse_sse_delta(role_only), None);
 
@@ -797,10 +1114,44 @@ mod tests {
     }
 
     #[test]
+    fn apply_reasoning_params_adapts_to_capability() {
+        let mut qwen_off = serde_json::json!({"model": "qwen4"});
+        apply_reasoning_params(&mut qwen_off, ReasoningMode::Off, ReasoningCapability::ToggleAndEffort);
+        assert_eq!(qwen_off["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(qwen_off.get("reasoning_effort").is_none());
+
+        let mut qwen_high = serde_json::json!({"model": "qwen4"});
+        apply_reasoning_params(&mut qwen_high, ReasoningMode::High, ReasoningCapability::ToggleAndEffort);
+        assert_eq!(qwen_high["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(qwen_high["reasoning_effort"], "high");
+
+        let mut r1 = serde_json::json!({"model": "r1"});
+        apply_reasoning_params(&mut r1, ReasoningMode::Off, ReasoningCapability::EffortOnly);
+        assert_eq!(r1["reasoning_effort"], "low");
+        assert!(r1.get("chat_template_kwargs").is_none());
+
+        let mut std_m = serde_json::json!({"model": "llama"});
+        apply_reasoning_params(&mut std_m, ReasoningMode::High, ReasoningCapability::None);
+        assert!(std_m.get("chat_template_kwargs").is_none());
+        assert!(std_m.get("reasoning_effort").is_none());
+    }
+
+    #[test]
     fn parse_sse_timings_extracts_predicted_per_second() {
         let chunk = r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"timings":{"predicted_n":14,"predicted_per_second":21.84}}"#;
         assert_eq!(parse_sse_timings(chunk), Some((14, 21.84)));
         assert_eq!(parse_sse_timings("data: [DONE]"), None);
+    }
+
+    #[test]
+    fn parse_sse_context_usage_reads_timings_and_usage() {
+        let with_timings = r#"data: {"timings":{"prompt_n":120,"predicted_n":45}}"#;
+        assert_eq!(parse_sse_context_usage(with_timings), Some(165));
+
+        let with_usage = r#"data: {"usage":{"prompt_tokens":200,"completion_tokens":80,"total_tokens":280}}"#;
+        assert_eq!(parse_sse_context_usage(with_usage), Some(280));
+
+        assert_eq!(parse_sse_context_usage("data: [DONE]"), None);
     }
 
     #[test]
@@ -832,5 +1183,65 @@ mod tests {
         let gemma = format_chat_prompt(&msgs, "gemma2");
         assert!(gemma.contains("<start_of_turn>model\nHello!<end_of_turn>"));
         assert!(gemma.ends_with("<start_of_turn>model\n"));
+    }
+
+    #[test]
+    fn apply_ctx_override_updates_ctx_len_and_reason() {
+        let mut plan = AutoLaunchPlan {
+            effective_backend: BackendChoice::TurboLlamaCpp,
+            ctx_len: 16384,
+            threads: 8,
+            n_gpu_layers: 999,
+            n_cpu_moe: 28,
+            override_tensors: Vec::new(),
+            ctk: "q8_0".to_string(),
+            ctv: "q8_0".to_string(),
+            static_hot_slots: 0,
+            use_mtp: false,
+            reason: "TurboLlamaCpp: 12/40 MoE layers on GPU (n_cpu_moe=28), PLE=CPU, ctx=16384, kv=q8_0/q8_0 (~88% of 7000 MiB free VRAM)".to_string(),
+        };
+
+        apply_ctx_override(&mut plan, None);
+        assert_eq!(plan.ctx_len, 16384);
+        assert!(plan.reason.contains("ctx=16384"));
+
+        apply_ctx_override(&mut plan, Some(0));
+        assert_eq!(plan.ctx_len, 16384);
+
+        apply_ctx_override(&mut plan, Some(8192));
+        assert_eq!(plan.ctx_len, 8192);
+        assert!(plan.reason.contains("ctx=8192"));
+        assert!(!plan.reason.contains("ctx=16384"));
+    }
+
+    #[test]
+    fn finalize_generation_metrics_computes_fallbacks_when_missing() {
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Please explain Rust ownership in one paragraph.".to_string(),
+        }];
+        let (toks, tps, ctx_used) = finalize_generation_metrics(
+            &msgs,
+            20,
+            1,
+            0.0,
+            None,
+            Duration::from_millis(100),
+        );
+        assert_eq!(toks, 1);
+        assert!((tps - 10.0).abs() < 1e-6);
+        assert_eq!(ctx_used, (46 + 20) / 4);
+
+        // Even with 0 chars, minimum is tokens_generated
+        let (_, tps_fast, ctx_min) = finalize_generation_metrics(
+            &[],
+            0,
+            5,
+            0.0,
+            Some(0),
+            Duration::from_millis(10),
+        );
+        assert!((tps_fast - 100.0).abs() < 1e-6);
+        assert_eq!(ctx_min, 5);
     }
 }

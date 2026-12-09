@@ -6,7 +6,7 @@
 //! - Uses its own QSA KV cache (`MtpState`), sharing `token_embd.weight` and `output.weight`.
 //! - Applies GGUF norm weights directly without adding `+1.0`.
 
-use crate::dequant::dequantize_row;
+use crate::dequant::{dequantize_row, matvec_subset_quantized};
 use crate::gguf_mmap::SplitGgufMmap;
 use crate::model::{
     forward_moe_layer, forward_qsa_layer, grouped_rmsnorm, hc_combine_slice, hc_final_mix_mmap,
@@ -14,7 +14,41 @@ use crate::model::{
     read_f32_vec_mmap, rmsnorm, CudaRuntime, QsaLayerState, Qwen4HyperParams, Qwen4Model,
 };
 use crate::EngineError;
+use std::collections::HashSet;
 use std::sync::Arc;
+
+/// Dynamic draft vocabulary set (`0..base_len` unioned with all token IDs observed
+/// in the current prompt and generated sequence so far).
+pub struct DraftVocabSet {
+    base_len: usize,
+    vocab_size: usize,
+    indices: Vec<usize>,
+    extra_seen: HashSet<usize>,
+}
+
+impl DraftVocabSet {
+    pub fn new(base_len: usize, vocab_size: usize) -> Self {
+        let clamped_base = base_len.min(vocab_size);
+        let indices: Vec<usize> = (0..clamped_base).collect();
+        Self {
+            base_len: clamped_base,
+            vocab_size,
+            indices,
+            extra_seen: HashSet::new(),
+        }
+    }
+
+    pub fn insert_token(&mut self, token_id: u32) {
+        let idx = token_id as usize;
+        if idx >= self.base_len && idx < self.vocab_size && self.extra_seen.insert(idx) {
+            self.indices.push(idx);
+        }
+    }
+
+    pub fn as_slice(&self) -> &[usize] {
+        &self.indices
+    }
+}
 
 /// Dedicated KV cache state for the `blk.40` MTP QSA layer.
 pub struct MtpState {
@@ -55,6 +89,13 @@ impl MtpDraftHead {
         Self::new(Arc::clone(&model.mmap), model.hp.clone())
     }
 
+    /// Try loading `MtpDraftHead` from `mmap`, returning `None` if `blk.{num_layers}.*`
+    /// MTP tensors are absent or hyperparameters cannot be parsed.
+    pub fn try_load(mmap: &Arc<SplitGgufMmap>) -> Option<Self> {
+        let hp = Qwen4HyperParams::from_mmap(mmap).ok()?;
+        Self::new(Arc::clone(mmap), hp).ok()
+    }
+
     /// Validate that all required `blk.{layer_idx}.*` and `nextn.*` tensors exist
     /// in `mmap` and return an initialized `MtpDraftHead`.
     pub fn new(mmap: Arc<SplitGgufMmap>, hp: Qwen4HyperParams) -> Result<Self, EngineError> {
@@ -88,6 +129,7 @@ impl MtpDraftHead {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_mtp_internal(
         &self,
         target_hidden_4stream: &[f32],
@@ -96,6 +138,7 @@ impl MtpDraftHead {
         mtp_state: &mut MtpState,
         cuda: Option<&CudaRuntime>,
         compute_logits: bool,
+        draft_vocab: Option<&[usize]>,
     ) -> Result<Option<u32>, EngineError> {
         let hp = &self.hp;
         let l = self.layer_idx;
@@ -270,7 +313,22 @@ impl MtpDraftHead {
             &mut h_mix,
         )?;
 
-        let tok = lm_head_argmax_dispatch(&self.mmap, cuda, hp, &h_mix)?;
+        let tok = match draft_vocab.filter(|v| !v.is_empty()) {
+            Some(row_indices) => {
+                let lm_name = if self.mmap.get_tensor("output.weight").is_ok() {
+                    "output.weight"
+                } else {
+                    "token_embd.weight"
+                };
+                let info = &self.mmap.get_tensor(lm_name)?.info;
+                let weight_bytes = self.mmap.tensor_bytes(lm_name)?;
+                let cols = info.dims[0] as usize;
+                let (tok, _) =
+                    matvec_subset_quantized(info.ggml_type, weight_bytes, cols, row_indices, &h_mix)?;
+                tok
+            }
+            None => lm_head_argmax_dispatch(&self.mmap, cuda, hp, &h_mix)?,
+        };
         Ok(Some(tok))
     }
 
@@ -302,6 +360,7 @@ impl MtpDraftHead {
             mtp_state,
             cuda,
             false,
+            None,
         )?;
         Ok(())
     }
@@ -335,8 +394,54 @@ impl MtpDraftHead {
                 mtp_state,
                 cuda,
                 true,
+                None,
             )?
             .ok_or_else(|| EngineError::InvalidShape("MTP draft_next missing logits".into()))?;
+        Ok(tok)
+    }
+
+    /// Draft greedy next token `d_1` scoring only the `draft_vocab` row subset of `output.weight`.
+    pub fn draft_next_pruned(
+        &self,
+        target_hidden_4stream: &[f32],
+        next_token_id: u32,
+        pos: usize,
+        mtp_state: &mut MtpState,
+        draft_vocab: &[usize],
+    ) -> Result<u32, EngineError> {
+        self.draft_next_pruned_with_cuda(
+            target_hidden_4stream,
+            next_token_id,
+            pos,
+            mtp_state,
+            None,
+            draft_vocab,
+        )
+    }
+
+    /// CUDA-capable variant of `draft_next_pruned`.
+    pub fn draft_next_pruned_with_cuda(
+        &self,
+        target_hidden_4stream: &[f32],
+        next_token_id: u32,
+        pos: usize,
+        mtp_state: &mut MtpState,
+        cuda: Option<&CudaRuntime>,
+        draft_vocab: &[usize],
+    ) -> Result<u32, EngineError> {
+        let tok = self
+            .forward_mtp_internal(
+                target_hidden_4stream,
+                next_token_id,
+                pos,
+                mtp_state,
+                cuda,
+                true,
+                Some(draft_vocab),
+            )?
+            .ok_or_else(|| {
+                EngineError::InvalidShape("MTP draft_next_pruned missing logits".into())
+            })?;
         Ok(tok)
     }
 }
@@ -708,6 +813,50 @@ mod tests {
         let l_restored = model2.forward_token(1, 1, &mut st, None, 1, None, None).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!(l_ref, l_restored);
+    }
+
+    #[test]
+    fn synthetic_mtp_pruned_draft_matches_greedy_output() {
+        let gguf_bytes = build_synthetic_qwen4_with_mtp_gguf();
+        let path = std::env::temp_dir().join("qwen4_synth_mtp_pruned_test.gguf");
+        std::fs::write(&path, &gguf_bytes).unwrap();
+
+        let model = Qwen4Model::load(&path).unwrap();
+        let plain = model.generate_greedy("abc", 10, None, None, false).unwrap();
+        let pruned = model
+            .generate_greedy_mtp_with_draft_vocab("abc", 10, None, None, None, None, false, 4)
+            .unwrap();
+
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            pruned.generated_ids, plain.generated_ids,
+            "Pruned MTP output MUST match plain greedy token-for-token!"
+        );
+    }
+
+    #[test]
+    fn streaming_greedy_automatically_uses_mtp_and_emits_verified_tokens() {
+        let gguf_bytes = build_synthetic_qwen4_with_mtp_gguf();
+        let path = std::env::temp_dir().join("qwen4_synth_streaming_mtp_test.gguf");
+        std::fs::write(&path, &gguf_bytes).unwrap();
+
+        let model = Qwen4Model::load(&path).unwrap();
+        assert!(MtpDraftHead::try_load(&model.mmap).is_some());
+
+        let plain = model.generate_greedy("abc", 10, None, None, false).unwrap();
+        let mut chunks = Vec::new();
+        let streamed = model
+            .generate_streaming_with_cuda("abc", 10, 0.0, None, None, |delta| {
+                chunks.push(delta.to_string());
+                true
+            })
+            .unwrap();
+
+        let _ = std::fs::remove_file(&path);
+
+        assert_eq!(streamed.generated_ids, plain.generated_ids);
+        assert!(streamed.mtp_drafted > 0, "expected streaming greedy to engage MTP");
+        assert_eq!(chunks.concat(), streamed.generated_text);
     }
 
     #[test]

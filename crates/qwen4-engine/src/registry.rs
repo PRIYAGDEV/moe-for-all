@@ -186,6 +186,14 @@ fn find_llama_server() -> Option<PathBuf> {
     None
 }
 
+/// Native reasoning / thinking control capability of a local GGUF model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReasoningCapability {
+    None,
+    ToggleAndEffort,
+    EffortOnly,
+}
+
 /// Discovered local GGUF model (with split multi-shard files collapsed into 1 entry).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelEntry {
@@ -287,6 +295,36 @@ impl ModelEntry {
             has_mtp,
             total_bytes,
             shard_count: shard_count.max(1),
+        }
+    }
+
+    /// Infer whether this model supports toggling thinking on/off (`ToggleAndEffort`),
+    /// always reasons with adjustable effort (`EffortOnly`), or is a standard non-reasoning model.
+    pub fn reasoning_capability(&self) -> ReasoningCapability {
+        let arch = self.architecture.to_ascii_lowercase();
+        let lower_name = self.name.to_ascii_lowercase();
+        let lower_path = self.path.to_string_lossy().to_ascii_lowercase();
+        let has_any = |needle: &str| lower_name.contains(needle) || lower_path.contains(needle);
+
+        if matches!(
+            arch.as_str(),
+            "qwen4exp" | "qwen3" | "qwen3moe" | "qwen35moe" | "qwen3next"
+        ) || has_any("qwen4")
+            || has_any("qwen3")
+            || has_any("glm-4")
+            || has_any("glm-5")
+        {
+            ReasoningCapability::ToggleAndEffort
+        } else if has_any("deepseek-r1")
+            || has_any("-r1")
+            || has_any("qwq")
+            || has_any("gpt-oss")
+            || has_any("thinking")
+            || has_any("reason")
+        {
+            ReasoningCapability::EffortOnly
+        } else {
+            ReasoningCapability::None
         }
     }
 }
@@ -730,5 +768,39 @@ mod tests {
         assert_eq!(plan_l.ctx_len, 8192);
         assert!(plan_l.override_tensors.is_empty());
         assert!(!plan_l.use_mtp);
+    }
+
+    #[test]
+    fn reasoning_capability_classifies_qwen4_r1_and_llama() {
+        let mk = |name: &str, arch: &str| ModelEntry {
+            path: PathBuf::from(format!("{}.gguf", name)),
+            name: name.to_string(),
+            architecture: arch.to_string(),
+            block_count: 32,
+            mtp_layers: 0,
+            expert_count: 0,
+            context_length: 32768,
+            has_ple: false,
+            has_mtp: false,
+            total_bytes: 4_000_000_000,
+            shard_count: 1,
+        };
+
+        assert_eq!(
+            mk("Qwen4-35B-A3B", "qwen4exp").reasoning_capability(),
+            ReasoningCapability::ToggleAndEffort
+        );
+        assert_eq!(
+            mk("GLM-4-9B", "chatglm").reasoning_capability(),
+            ReasoningCapability::ToggleAndEffort
+        );
+        assert_eq!(
+            mk("DeepSeek-R1-Distill-Qwen-7B", "qwen2").reasoning_capability(),
+            ReasoningCapability::EffortOnly
+        );
+        assert_eq!(
+            mk("Meta-Llama-3.1-8B-Instruct", "llama").reasoning_capability(),
+            ReasoningCapability::None
+        );
     }
 }

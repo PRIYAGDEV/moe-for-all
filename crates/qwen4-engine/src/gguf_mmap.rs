@@ -9,8 +9,171 @@ use crate::EngineError;
 use memmap2::{Mmap, MmapOptions};
 use qwen4_core::gguf::{read_gguf_metadata_from_file, GgufFile, MetadataValue, TensorInfo};
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::path::{Path, PathBuf};
+
+#[cfg(windows)]
+const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+#[cfg(windows)]
+const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+
+/// 4096-byte-aligned scratch buffer for Windows `FILE_FLAG_NO_BUFFERING` I/O.
+#[repr(C, align(4096))]
+struct Aligned4K<const N: usize>([u8; N]);
+
+/// Read-only direct-I/O file handle for cold multi-GB shards (such as Shard 2's
+/// 11.52 GB `per_layer_token_embd.weight`), avoiding OS page-cache pollution.
+pub struct DirectFileShard {
+    file: File,
+    file_len: u64,
+    no_buffering: bool,
+}
+
+impl DirectFileShard {
+    /// Open `path` with `FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS` on Windows,
+    /// automatically falling back to standard buffered `File::open` if the path or
+    /// filesystem rejects unbuffered sector-aligned I/O.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::{FileExt, OpenOptionsExt};
+            if let Ok(file) = OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_RANDOM_ACCESS)
+                .open(path)
+            {
+                let file_len = file.metadata()?.len();
+                if file_len == 0 {
+                    return Ok(Self {
+                        file,
+                        file_len,
+                        no_buffering: true,
+                    });
+                }
+                let mut probe = Aligned4K([0u8; 4096]);
+                if file.seek_read(&mut probe.0, 0).is_ok() {
+                    return Ok(Self {
+                        file,
+                        file_len,
+                        no_buffering: true,
+                    });
+                }
+            }
+        }
+
+        let file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        Ok(Self {
+            file,
+            file_len,
+            no_buffering: false,
+        })
+    }
+
+    pub fn len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.file_len == 0
+    }
+
+    pub fn is_no_buffering(&self) -> bool {
+        self.no_buffering
+    }
+
+    fn seek_read_raw(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            self.file.seek_read(buf, offset)
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            self.file.read_at(buf, offset)
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (buf, offset);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "positional seek_read not supported on this platform",
+            ))
+        }
+    }
+
+    /// Thread-safe, lock-free positional read of `dst.len()` bytes starting at `file_offset`.
+    /// Rounds each I/O request to 4096-byte sector boundaries into a 4 KiB-aligned stack
+    /// buffer so `FILE_FLAG_NO_BUFFERING` reads succeed at arbitrary unaligned offsets.
+    pub fn read_exact_at(&self, file_offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let end = file_offset
+            .checked_add(dst.len() as u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "file offset overflow"))?;
+        if end > self.file_len {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "read range {}..{} exceeds file size {}",
+                    file_offset, end, self.file_len
+                ),
+            ));
+        }
+
+        let mut stack_buf = Aligned4K([0u8; 8192]);
+        let mut written = 0usize;
+        while written < dst.len() {
+            let cur_off = file_offset + written as u64;
+            let align_start = cur_off & !4095;
+            let head_skip = (cur_off - align_start) as usize;
+            let max_useful = stack_buf.0.len() - head_skip;
+            let take = (dst.len() - written).min(max_useful);
+            let chunk_end = cur_off + take as u64;
+            let align_end = (chunk_end + 4095) & !4095;
+            let read_len = (align_end - align_start) as usize;
+
+            let n = self.seek_read_raw(&mut stack_buf.0[..read_len], align_start)?;
+            if n <= head_skip {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "short direct read at aligned offset {} (got {} bytes, needed > {})",
+                        align_start, n, head_skip
+                    ),
+                ));
+            }
+            let avail = (n - head_skip).min(take);
+            dst[written..written + avail]
+                .copy_from_slice(&stack_buf.0[head_skip..head_skip + avail]);
+            written += avail;
+        }
+        Ok(())
+    }
+}
+
+enum ShardBacking {
+    Mmap(Mmap),
+    Direct(DirectFileShard),
+}
+
+impl ShardBacking {
+    fn len_usize(&self, path_hint: &Path) -> Result<usize, EngineError> {
+        match self {
+            ShardBacking::Mmap(m) => Ok(m.len()),
+            ShardBacking::Direct(d) => usize::try_from(d.len()).map_err(|_| {
+                EngineError::InvalidShape(format!(
+                    "direct shard '{}' size {} exceeds usize",
+                    path_hint.display(),
+                    d.len()
+                ))
+            }),
+        }
+    }
+}
 
 /// Metadata and byte location of one tensor inside a memory-mapped shard.
 #[derive(Debug, Clone)]
@@ -23,9 +186,10 @@ pub struct MappedTensor {
     pub byte_len: usize,
 }
 
-/// Read-only memory-mapped view over a single- or multi-shard GGUF model.
+/// Read-only memory-mapped (plus optional direct-I/O for cold PLE shards) view
+/// over a single- or multi-shard GGUF model.
 pub struct SplitGgufMmap {
-    shards: Vec<Mmap>,
+    shards: Vec<ShardBacking>,
     metadata: HashMap<String, MetadataValue>,
     tensors: HashMap<String, MappedTensor>,
 }
@@ -174,7 +338,7 @@ impl SplitGgufMmap {
 
         let shard1_mmap = map_shard_read_only(shard1_path)?;
         index_shard(0, &shard1_gguf, shard1_mmap.len(), &mut tensors)?;
-        shards.push(shard1_mmap);
+        shards.push(ShardBacking::Mmap(shard1_mmap));
 
         for shard_idx in 1..split_count {
             let sibling_path = shard_sibling_path(shard1_path, shard_idx, split_count)?;
@@ -189,9 +353,18 @@ impl SplitGgufMmap {
                     )));
                 }
             }
-            let sibling_mmap = map_shard_read_only(&sibling_path)?;
-            index_shard(shard_idx, &sibling_gguf, sibling_mmap.len(), &mut tensors)?;
-            shards.push(sibling_mmap);
+            let holds_ple = sibling_gguf
+                .tensors
+                .iter()
+                .any(|t| t.name == "per_layer_token_embd.weight");
+            let backing = if holds_ple {
+                ShardBacking::Direct(DirectFileShard::open(&sibling_path)?)
+            } else {
+                ShardBacking::Mmap(map_shard_read_only(&sibling_path)?)
+            };
+            let shard_len = backing.len_usize(&sibling_path)?;
+            index_shard(shard_idx, &sibling_gguf, shard_len, &mut tensors)?;
+            shards.push(backing);
         }
 
         if let Some(expected) = expected_total_tensors {
@@ -237,24 +410,23 @@ impl SplitGgufMmap {
     /// Return the zero-copy packed byte slice for the entire tensor `name`.
     pub fn tensor_bytes(&self, name: &str) -> Result<&[u8], EngineError> {
         let entry = self.get_tensor(name)?;
-        let shard = &self.shards[entry.shard_idx];
-        Ok(&shard[entry.byte_offset..entry.byte_offset + entry.byte_len])
+        match &self.shards[entry.shard_idx] {
+            ShardBacking::Mmap(shard) => {
+                Ok(&shard[entry.byte_offset..entry.byte_offset + entry.byte_len])
+            }
+            ShardBacking::Direct(_) => Err(EngineError::SplitShardError(format!(
+                "tensor '{}' resides on a direct-I/O shard; use read_row_into",
+                name
+            ))),
+        }
     }
 
-    /// Return the zero-copy packed byte slice for row `row_idx` of tensor `name`
-    /// (where each row has `dims[0]` elements, and total rows is `product(dims[1..])`).
-    pub fn row_bytes(&self, name: &str, row_idx: usize) -> Result<&[u8], EngineError> {
-        self.slice_rows_bytes(name, row_idx, 1)
-    }
-
-    /// Return a contiguous zero-copy slice of `num_rows` rows starting at `start_row`
-    /// (useful for slicing a single MoE expert out of `ffn_{gate,up,down}_exps.weight`).
-    pub fn slice_rows_bytes(
+    fn resolve_row_slice_range(
         &self,
         name: &str,
         start_row: usize,
         num_rows: usize,
-    ) -> Result<&[u8], EngineError> {
+    ) -> Result<(usize, usize, usize), EngineError> {
         let entry = self.get_tensor(name)?;
         if entry.info.dims.is_empty() || entry.info.dims[0] == 0 {
             return Err(EngineError::InvalidShape(format!(
@@ -291,10 +463,64 @@ impl SplitGgufMmap {
         let len = num_rows.checked_mul(row_bytes).ok_or_else(|| {
             EngineError::InvalidShape(format!("row len overflow for '{}'", name))
         })?;
-        let end = start.checked_add(len).ok_or_else(|| {
+        let _end = start.checked_add(len).ok_or_else(|| {
             EngineError::InvalidShape(format!("slice end overflow for '{}'", name))
         })?;
-        Ok(&self.shards[entry.shard_idx][start..end])
+        Ok((entry.shard_idx, start, len))
+    }
+
+    /// Return the zero-copy packed byte slice for row `row_idx` of tensor `name`
+    /// (where each row has `dims[0]` elements, and total rows is `product(dims[1..])`).
+    pub fn row_bytes(&self, name: &str, row_idx: usize) -> Result<&[u8], EngineError> {
+        self.slice_rows_bytes(name, row_idx, 1)
+    }
+
+    /// Copy the packed bytes for row `row_idx` of tensor `name` into `dst`.
+    /// Works uniformly for both memory-mapped shards and `DirectFileShard`s.
+    pub fn read_row_into(
+        &self,
+        name: &str,
+        row_idx: usize,
+        dst: &mut [u8],
+    ) -> Result<(), EngineError> {
+        let (shard_idx, start, len) = self.resolve_row_slice_range(name, row_idx, 1)?;
+        if dst.len() != len {
+            return Err(EngineError::InvalidShape(format!(
+                "read_row_into buffer len {} != expected {} bytes for '{}' row {}",
+                dst.len(),
+                len,
+                name,
+                row_idx
+            )));
+        }
+        match &self.shards[shard_idx] {
+            ShardBacking::Mmap(shard) => {
+                dst.copy_from_slice(&shard[start..start + len]);
+                Ok(())
+            }
+            ShardBacking::Direct(direct) => {
+                direct.read_exact_at(start as u64, dst)?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Return a contiguous zero-copy slice of `num_rows` rows starting at `start_row`
+    /// (useful for slicing a single MoE expert out of `ffn_{gate,up,down}_exps.weight`).
+    pub fn slice_rows_bytes(
+        &self,
+        name: &str,
+        start_row: usize,
+        num_rows: usize,
+    ) -> Result<&[u8], EngineError> {
+        let (shard_idx, start, len) = self.resolve_row_slice_range(name, start_row, num_rows)?;
+        match &self.shards[shard_idx] {
+            ShardBacking::Mmap(shard) => Ok(&shard[start..start + len]),
+            ShardBacking::Direct(_) => Err(EngineError::SplitShardError(format!(
+                "tensor '{}' resides on a direct-I/O shard; use read_row_into",
+                name
+            ))),
+        }
     }
 
     /// Return the zero-copy packed byte slice for `expert_idx` in a 3D MoE
@@ -442,6 +668,99 @@ mod tests {
     }
 
     #[test]
+    fn direct_file_shard_read_exact_at_matches_regular_file_across_boundaries() {
+        let dir = std::env::temp_dir().join(format!("qwen4_direct_shard_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("direct_probe.bin");
+
+        let file_len = 17_123usize;
+        let expected: Vec<u8> = (0..file_len)
+            .map(|i| ((i * 73 + 19) ^ (i >> 5)) as u8)
+            .collect();
+        File::create(&path).unwrap().write_all(&expected).unwrap();
+
+        let shard = DirectFileShard::open(&path).unwrap();
+        assert_eq!(shard.len(), file_len as u64);
+
+        let cases = [
+            (0usize, 72usize),
+            (17, 72),
+            (4060, 72),
+            (4096, 72),
+            (4096, 4096),
+            (3500, 9500),
+            (file_len - 72, 72),
+            (file_len - 1, 1),
+        ];
+        for (off, len) in cases {
+            let mut got = vec![0u8; len];
+            shard.read_exact_at(off as u64, &mut got).unwrap();
+            assert_eq!(
+                got.as_slice(),
+                &expected[off..off + len],
+                "mismatch at offset {} len {}",
+                off,
+                len
+            );
+        }
+
+        let mut oob = [0u8; 10];
+        assert!(shard.read_exact_at((file_len - 5) as u64, &mut oob).is_err());
+
+        drop(shard);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn secondary_ple_shard_uses_direct_io_and_read_row_into() {
+        let dir = std::env::temp_dir().join(format!("qwen4_ple_direct_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("ple-test-00001-of-00002.gguf");
+        let p2 = dir.join("ple-test-00002-of-00002.gguf");
+
+        let data1: Vec<u8> = (0..12).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        let rows = 5usize;
+        let cols = 128usize;
+        let data2: Vec<u8> = (0..rows * cols)
+            .flat_map(|i| ((i as f32) * 0.25).to_le_bytes())
+            .collect();
+
+        let b1 = build_synthetic_split_shard(0, 2, 2, "token_embd.weight", &[4, 3], &data1);
+        let b2 = build_synthetic_split_shard(
+            1,
+            2,
+            2,
+            "per_layer_token_embd.weight",
+            &[cols as u64, rows as u64],
+            &data2,
+        );
+        File::create(&p1).unwrap().write_all(&b1).unwrap();
+        File::create(&p2).unwrap().write_all(&b2).unwrap();
+
+        let mmap = SplitGgufMmap::open(&p1).unwrap();
+        assert!(matches!(mmap.shards[0], ShardBacking::Mmap(_)));
+        assert!(matches!(mmap.shards[1], ShardBacking::Direct(_)));
+        assert!(mmap.row_bytes("per_layer_token_embd.weight", 0).is_err());
+
+        let row_bytes_len = cols * 4;
+        let mut buf = vec![0u8; row_bytes_len];
+        for r in 0..rows {
+            mmap.read_row_into("per_layer_token_embd.weight", r, &mut buf)
+                .unwrap();
+            assert_eq!(
+                buf.as_slice(),
+                &data2[r * row_bytes_len..(r + 1) * row_bytes_len]
+            );
+        }
+
+        drop(mmap);
+        let _ = std::fs::remove_file(&p1);
+        let _ = std::fs::remove_file(&p2);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
     #[ignore = "requires 28.7 GB Qwen4-35B-A3B GGUF shards on disk"]
     fn real_qwen4_gguf_mmap_and_dequant_smoke() {
         let shard1 = Path::new(r"C:\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf");
@@ -464,9 +783,11 @@ mod tests {
                 "unexpected ggml_type for {}",
                 name
             );
-            let row = mmap.row_bytes(name, 0).expect("row 0 bytes");
+            let rbytes = row_byte_size(info.ggml_type, info.dims[0] as usize).expect("row size");
+            let mut row_buf = vec![0u8; rbytes];
+            mmap.read_row_into(name, 0, &mut row_buf).expect("row 0 bytes");
             let mut dst = vec![0.0_f32; info.dims[0] as usize];
-            dequantize_row(info.ggml_type, row, &mut dst).expect("dequantize row 0");
+            dequantize_row(info.ggml_type, &row_buf, &mut dst).expect("dequantize row 0");
             assert!(
                 dst.iter().all(|v| v.is_finite()),
                 "non-finite value in dequantized row 0 of {}",

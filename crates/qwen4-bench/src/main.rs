@@ -19,6 +19,7 @@
 //! The bench prompt is fixed on purpose: same prompt, same token count,
 //! temperature 0, so numbers compare across runs, engines and quants.
 
+use qwen4_core::cache::{AdaptiveExpertCache, ExpertCache};
 use qwen4_core::gguf::{read_gguf_metadata_from_file, TensorInfo};
 use qwen4_core::predictor::ExpertTransitionPredictor;
 use qwen4_core::trace::{read_trace_jsonl, split_transitions_by_token};
@@ -27,7 +28,7 @@ use qwen4_engine::cuda_backend::CudaRuntime;
 use qwen4_engine::model::Qwen4Model;
 use qwen4_engine::prefetch::ExpertCacheManager;
 use qwen4_engine::ram_cache::WarmRamExpertCache;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::path::Path;
 use std::process::ExitCode;
@@ -45,7 +46,8 @@ fn usage() -> ExitCode {
     eprintln!("  qwen4-bench inspect <model.gguf> [--all-tensors]");
     eprintln!("  qwen4-bench bench [--server URL] [--prompt \"...\"] [--n-predict N] [--openai] [--model NAME]");
     eprintln!("  qwen4-bench train-predictor <trace.jsonl> [--train-frac 0.8] [--k 8,16,24,32] [--save predictor.json]");
-    eprintln!("  qwen4-bench trace <shard1.gguf> [--prompt \"...\"] [--n-predict N] [--out traces/m1-trace.jsonl] [--predictor predictor.json] [--cache-slots N] [--prefetch-k K] [--static-hot-slots N] [--ram-warm-slots N] [--profile] [--mtp] [--cuda]");
+    eprintln!("  qwen4-bench compare-cache <trace.jsonl> [--slots 16,24,32]");
+    eprintln!("  qwen4-bench trace <shard1.gguf> [--prompt \"...\"] [--n-predict N] [--out traces/m1-trace.jsonl] [--predictor predictor.json] [--cache-slots N] [--prefetch-k K] [--static-hot-slots N] [--ram-warm-slots N] [--profile] [--mtp] [--mtp-draft-vocab N] [--cuda]");
     ExitCode::from(2)
 }
 
@@ -515,6 +517,136 @@ fn train_predictor(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+fn compare_cache(args: &[String]) -> ExitCode {
+    let mut trace_path: Option<String> = None;
+    let mut slot_list: Vec<usize> = vec![16, 24, 32];
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--slots" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("--slots requires a comma-separated list of integers");
+                    return usage();
+                };
+                let mut parsed = Vec::new();
+                for part in val.split(',') {
+                    match part.trim().parse::<usize>() {
+                        Ok(n) if n > 0 => parsed.push(n),
+                        _ => {
+                            eprintln!("invalid --slots value: {}", val);
+                            return usage();
+                        }
+                    }
+                }
+                if parsed.is_empty() {
+                    eprintln!("--slots requires at least one positive integer");
+                    return usage();
+                }
+                slot_list = parsed;
+            }
+            other if other.starts_with('-') => {
+                eprintln!("unknown flag: {}", other);
+                return usage();
+            }
+            other => {
+                if trace_path.is_some() {
+                    eprintln!("unexpected extra argument: {}", other);
+                    return usage();
+                }
+                trace_path = Some(other.to_string());
+            }
+        }
+        i += 1;
+    }
+
+    let Some(trace_path) = trace_path else {
+        return usage();
+    };
+    let records = match read_trace_jsonl(Path::new(&trace_path)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("failed to read trace {}: {}", trace_path, e);
+            return ExitCode::from(1);
+        }
+    };
+    if records.is_empty() {
+        eprintln!("trace {} has 0 records", trace_path);
+        return ExitCode::from(1);
+    }
+
+    let num_layers = records.iter().map(|r| r.layer).max().unwrap_or(0) + 1;
+    let total_lookups: u64 = records.iter().map(|r| r.experts.len() as u64).sum();
+
+    // Oracle global marginal frequency per layer
+    let mut marginal: Vec<HashMap<u32, u64>> = vec![HashMap::new(); num_layers];
+    for rec in &records {
+        for &e in &rec.experts {
+            *marginal[rec.layer].entry(e).or_insert(0) += 1;
+        }
+    }
+
+    println!(
+        "trace: {} (records={}, layers={}, expert_lookups={})",
+        trace_path,
+        records.len(),
+        num_layers,
+        total_lookups
+    );
+
+    for &slots in &slot_list {
+        let mut lru_layers: Vec<ExpertCache> =
+            (0..num_layers).map(|_| ExpertCache::new(slots)).collect();
+        let mut adaptive_layers: Vec<AdaptiveExpertCache> = (0..num_layers)
+            .map(|_| AdaptiveExpertCache::new(slots))
+            .collect();
+
+        let static_top: Vec<HashSet<u32>> = marginal
+            .iter()
+            .map(|counts| {
+                let mut pairs: Vec<(u32, u64)> = counts.iter().map(|(&e, &c)| (e, c)).collect();
+                pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                pairs.into_iter().take(slots).map(|(e, _)| e).collect()
+            })
+            .collect();
+
+        let mut static_hits = 0u64;
+        for rec in &records {
+            let l = rec.layer;
+            for &e in &rec.experts {
+                if !lru_layers[l].contains(e) {
+                    lru_layers[l].insert(e);
+                }
+                adaptive_layers[l].access(e);
+                if static_top[l].contains(&e) {
+                    static_hits += 1;
+                }
+            }
+        }
+
+        let lru_hits: u64 = lru_layers.iter().map(|c| c.hits).sum();
+        let adaptive_hits: u64 = adaptive_layers.iter().map(|c| c.hits).sum();
+        let pct = |h: u64| (h as f64) * 100.0 / (total_lookups.max(1) as f64);
+
+        println!(
+            "slots={:>2}: Plain LRU = {:>6.2}% ({}/{}) | Basalt Adaptive = {:>6.2}% ({}/{}) | Static Top-N (oracle) = {:>6.2}% ({}/{})",
+            slots,
+            pct(lru_hits),
+            lru_hits,
+            total_lookups,
+            pct(adaptive_hits),
+            adaptive_hits,
+            total_lookups,
+            pct(static_hits),
+            static_hits,
+            total_lookups
+        );
+    }
+
+    ExitCode::SUCCESS
+}
+
 fn trace_cmd(args: &[String]) -> ExitCode {
     let mut shard1: Option<String> = None;
     let mut prompt = DEFAULT_PROMPT.to_string();
@@ -527,6 +659,7 @@ fn trace_cmd(args: &[String]) -> ExitCode {
     let mut ram_warm_slots = 0usize;
     let mut enable_profile = false;
     let mut enable_mtp = false;
+    let mut mtp_draft_vocab = 0usize;
     let mut enable_cuda = false;
 
     let mut i = 0;
@@ -631,6 +764,20 @@ fn trace_cmd(args: &[String]) -> ExitCode {
             }
             "--mtp" => {
                 enable_mtp = true;
+            }
+            "--mtp-draft-vocab" => {
+                i += 1;
+                let Some(val) = args.get(i) else {
+                    eprintln!("--mtp-draft-vocab requires a value");
+                    return usage();
+                };
+                mtp_draft_vocab = match val.parse() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        eprintln!("invalid --mtp-draft-vocab value: {}", val);
+                        return usage();
+                    }
+                };
             }
             "--cuda" => {
                 enable_cuda = true;
@@ -806,7 +953,7 @@ fn trace_cmd(args: &[String]) -> ExitCode {
 
     #[cfg(feature = "cuda")]
     let gen_res = if enable_mtp {
-        model.generate_greedy_mtp_with_cuda_and_ram(
+        model.generate_greedy_mtp_with_draft_vocab(
             &prompt,
             n_predict,
             effective_out.as_deref().map(Path::new),
@@ -814,6 +961,7 @@ fn trace_cmd(args: &[String]) -> ExitCode {
             warm_ram.as_ref(),
             cuda_rt.as_ref(),
             enable_profile,
+            mtp_draft_vocab,
         )
     } else {
         model.generate_greedy_with_cuda_and_ram(
@@ -829,7 +977,7 @@ fn trace_cmd(args: &[String]) -> ExitCode {
 
     #[cfg(not(feature = "cuda"))]
     let gen_res = if enable_mtp {
-        model.generate_greedy_mtp_with_cuda_and_ram(
+        model.generate_greedy_mtp_with_draft_vocab(
             &prompt,
             n_predict,
             effective_out.as_deref().map(Path::new),
@@ -837,6 +985,7 @@ fn trace_cmd(args: &[String]) -> ExitCode {
             warm_ram.as_ref(),
             None,
             enable_profile,
+            mtp_draft_vocab,
         )
     } else {
         model.generate_greedy_with_cuda_and_ram(
@@ -862,6 +1011,7 @@ fn trace_cmd(args: &[String]) -> ExitCode {
     println!("prompt tok/s: {:.2}", stats.prompt_tok_s);
     println!("decode tok/s: {:.2}", stats.decode_tok_s);
     if enable_mtp {
+        println!("mtp draft vocab: {}", if mtp_draft_vocab == 0 { "full".to_string() } else { mtp_draft_vocab.to_string() });
         println!("mtp drafted: {}", stats.mtp_drafted);
         println!("mtp accepted: {}", stats.mtp_accepted);
         println!("mtp accept rate: {:.2}%", stats.mtp_accept_rate * 100.0);
@@ -994,6 +1144,7 @@ fn main() -> ExitCode {
         Some("inspect") => inspect(&args[2..]),
         Some("bench") => bench(&args[2..]),
         Some("train-predictor") => train_predictor(&args[2..]),
+        Some("compare-cache") => compare_cache(&args[2..]),
         Some("trace") => trace_cmd(&args[2..]),
         _ => usage(),
     }

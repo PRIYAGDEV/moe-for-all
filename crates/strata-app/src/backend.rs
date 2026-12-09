@@ -591,6 +591,11 @@ fn launch_turbo_server(
         "llama-server.exe not found in C:\\tools\\llama-b13070\\, current dir, or PATH".to_string()
     })?;
 
+    let stderr_log = std::env::temp_dir().join("moe-for-all-llama-server.log");
+    let stderr_stdio = std::fs::File::create(&stderr_log)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
     let mut cmd = Command::new(&exe);
     cmd.arg("-m")
         .arg(&model.path)
@@ -613,7 +618,7 @@ fn launch_turbo_server(
         .arg("--port")
         .arg(LLAMA_SERVER_PORT.to_string())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(stderr_stdio);
 
     if plan.n_cpu_moe > 0 {
         cmd.arg("--n-cpu-moe").arg(plan.n_cpu_moe.to_string());
@@ -646,7 +651,21 @@ fn launch_turbo_server(
         }
         if let Some(child) = server_child.as_mut() {
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("llama-server exited early with status {}", status));
+                let tail = std::fs::read_to_string(&stderr_log)
+                    .map(|txt| {
+                        let lines: Vec<&str> =
+                            txt.lines().filter(|l| !l.trim().is_empty()).collect();
+                        let start = lines.len().saturating_sub(6);
+                        lines[start..].join(" | ")
+                    })
+                    .unwrap_or_default();
+                if tail.is_empty() {
+                    return Err(format!("llama-server exited early with status {}", status));
+                }
+                return Err(format!(
+                    "llama-server exited ({}): {}",
+                    status, tail
+                ));
             }
         }
         if let Ok(resp) = agent.get(&health_url).call() {

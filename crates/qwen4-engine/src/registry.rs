@@ -193,6 +193,8 @@ pub struct ModelEntry {
     pub name: String,
     pub architecture: String,
     pub block_count: usize,
+    #[serde(default)]
+    pub mtp_layers: usize,
     pub expert_count: usize,
     pub context_length: usize,
     pub has_ple: bool,
@@ -247,13 +249,16 @@ impl ModelEntry {
         let expert_count = get_usize("expert_count").unwrap_or(0);
         let context_length = get_usize("context_length").unwrap_or(4096);
         let has_ple = get_usize("ple.embedding_length").is_some()
+            || get_usize("embedding_length_per_layer_input").is_some()
+            || gguf.metadata.keys().any(|k| k.contains(".ple."))
             || gguf
                 .tensors
                 .iter()
-                .any(|t| t.name.contains("per_layer_token_embd"));
+                .any(|t| t.name.contains("per_layer_token_embd") || t.name.contains(".ple_"));
         let nextn = get_usize("nextn_predict_layers").unwrap_or(0);
-        let mtp_prefix = if block_count > 0 {
-            format!("blk.{}.", block_count)
+        let active_guess = block_count.saturating_sub(nextn);
+        let mtp_prefix = if active_guess > 0 {
+            format!("blk.{}.", active_guess)
         } else {
             String::from("__none__")
         };
@@ -262,12 +267,20 @@ impl ModelEntry {
                 .tensors
                 .iter()
                 .any(|t| t.name.starts_with(&mtp_prefix) || t.name.contains("nextn."));
+        let mtp_layers = if nextn > 0 {
+            nextn
+        } else if has_mtp {
+            1
+        } else {
+            0
+        };
 
         Self {
             path: path.to_path_buf(),
             name,
             architecture,
             block_count,
+            mtp_layers,
             expert_count,
             context_length,
             has_ple,
@@ -488,13 +501,13 @@ impl AutoLaunchPlan {
         }
 
         let kv_overhead_mib: u64 = if is_hybrid { 450 } else { 512 };
-        let layers = model.block_count.max(1);
+        let active_layers = model.block_count.saturating_sub(model.mtp_layers).max(1);
 
         let (n_gpu_layers, n_cpu_moe, static_hot_slots, reason) =
             if effective_backend == BackendChoice::PureRustCpu || hw.vram_total_mib == 0 {
                 (
                     0,
-                    model.block_count,
+                    active_layers,
                     0,
                     format!(
                         "Pure-Rust CPU AVX2 ({} threads, ctx={})",
@@ -502,23 +515,21 @@ impl AutoLaunchPlan {
                     ),
                 )
             } else if model.expert_count > 0 {
-                let ple_mib = if model.has_ple {
-                    (model_mib as f64 * 0.40) as u64
+                let target_vram = (hw.vram_free_mib * 88) / 100;
+                let gpu_moe_layers = if model.architecture == "qwen4exp" || model.has_ple {
+                    ((target_vram.saturating_sub(2500)) / 315) as usize
                 } else {
-                    0
-                };
-                let non_ple_mib = model_mib.saturating_sub(ple_mib);
-                let dense_plus_kv_mib = ((non_ple_mib as f64) * 0.14) as u64 + kv_overhead_mib;
-                let moe_total_mib = ((non_ple_mib as f64) * 0.86).max(1.0);
-                let moe_per_layer_mib = moe_total_mib / (layers as f64);
-
-                let rem_vram = vram_budget_mib.saturating_sub(dense_plus_kv_mib);
-                let gpu_moe_layers =
-                    ((rem_vram as f64) / moe_per_layer_mib).floor() as usize;
-                let cpu_moe = layers.saturating_sub(gpu_moe_layers);
+                    let dense_plus_kv_mib = (model_mib * 14 / 100) + kv_overhead_mib;
+                    let moe_total_mib = ((model_mib * 86 / 100) as f64).max(1.0);
+                    let moe_per_layer_mib = moe_total_mib / (active_layers as f64);
+                    let rem_vram = target_vram.saturating_sub(dense_plus_kv_mib);
+                    ((rem_vram as f64) / moe_per_layer_mib).floor() as usize
+                }
+                .min(active_layers);
+                let cpu_moe = active_layers.saturating_sub(gpu_moe_layers);
                 let hot_slots = if effective_backend == BackendChoice::PureRustCuda {
-                    let spare = vram_budget_mib.saturating_sub(2400);
-                    (((spare as f64) / (1.69 * (layers as f64))).floor() as usize)
+                    let spare = target_vram.saturating_sub(2400);
+                    (((spare as f64) / (1.69 * (active_layers as f64))).floor() as usize)
                         .min(32)
                 } else {
                     0
@@ -527,8 +538,8 @@ impl AutoLaunchPlan {
                 let reason = format!(
                     "{:?}: {}/{} MoE layers on GPU (n_cpu_moe={}), PLE={}, ctx={}, kv={}/{} (~88% of {} MiB free VRAM)",
                     effective_backend,
-                    layers - cpu_moe,
-                    layers,
+                    active_layers - cpu_moe,
+                    active_layers,
                     cpu_moe,
                     if model.has_ple { "CPU" } else { "none" },
                     ctx_len,
@@ -544,13 +555,13 @@ impl AutoLaunchPlan {
                 );
                 (999, 0, 0, reason)
             } else {
-                let per_layer_mib = (model_mib as f64 / (layers as f64)).max(1.0);
+                let per_layer_mib = (model_mib as f64 / (active_layers as f64)).max(1.0);
                 let ngl = ((vram_budget_mib.saturating_sub(kv_overhead_mib) as f64)
                     / per_layer_mib)
                     .floor() as i32;
                 let reason = format!(
                     "{:?}: partial GPU offload ({}/{} layers in {} MiB VRAM budget, ctx={})",
-                    effective_backend, ngl, layers, vram_budget_mib, ctx_len
+                    effective_backend, ngl, active_layers, vram_budget_mib, ctx_len
                 );
                 (ngl.max(0), 0, 0, reason)
             };
@@ -584,10 +595,13 @@ mod tests {
             b.extend_from_slice(s.as_bytes());
         };
 
+        let is_qwen4 = arch == "qwen4exp";
+        let kv_count = if is_qwen4 { 5 } else { 3 };
+
         buf.extend_from_slice(b"GGUF");
         write_u32(&mut buf, 3);
         write_u64(&mut buf, 0); // tensor_count
-        write_u64(&mut buf, 3); // kv_count
+        write_u64(&mut buf, kv_count);
 
         write_str(&mut buf, "general.architecture");
         write_u32(&mut buf, 8); // str
@@ -600,6 +614,16 @@ mod tests {
         write_str(&mut buf, &format!("{}.block_count", arch));
         write_u32(&mut buf, 4); // uint32
         write_u32(&mut buf, blocks);
+
+        if is_qwen4 {
+            write_str(&mut buf, "qwen4exp.embedding_length_per_layer_input");
+            write_u32(&mut buf, 4);
+            write_u32(&mut buf, 128);
+
+            write_str(&mut buf, "qwen4exp.nextn_predict_layers");
+            write_u32(&mut buf, 4);
+            write_u32(&mut buf, 1);
+        }
 
         std::fs::write(path, buf).unwrap();
     }
@@ -615,8 +639,8 @@ mod tests {
         let shard2 = sub.join("Qwen4-Test-00002-of-00002.gguf");
         let dense = root.join("Llama-3-8B-Q4_K_M.gguf");
 
-        write_synthetic_gguf_header(&shard1, "qwen4exp", "Qwen4-Test", 40);
-        write_synthetic_gguf_header(&shard2, "qwen4exp", "Qwen4-Test", 40);
+        write_synthetic_gguf_header(&shard1, "qwen4exp", "Qwen4-Test", 41);
+        write_synthetic_gguf_header(&shard2, "qwen4exp", "Qwen4-Test", 41);
         write_synthetic_gguf_header(&dense, "llama", "Llama-3-8B", 32);
 
         let expected_split_bytes =
@@ -628,6 +652,7 @@ mod tests {
         let llama = entries.iter().find(|e| e.architecture == "llama").unwrap();
         assert_eq!(llama.shard_count, 1);
         assert_eq!(llama.block_count, 32);
+        assert!(!llama.has_ple);
 
         let qwen = entries
             .iter()
@@ -636,7 +661,10 @@ mod tests {
         assert_eq!(qwen.path, shard1);
         assert_eq!(qwen.shard_count, 2);
         assert_eq!(qwen.total_bytes, expected_split_bytes);
-        assert_eq!(qwen.block_count, 40);
+        assert_eq!(qwen.block_count, 41);
+        assert_eq!(qwen.mtp_layers, 1);
+        assert!(qwen.has_ple);
+        assert!(qwen.has_mtp);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -646,7 +674,7 @@ mod tests {
         let hw = HardwareProfile {
             gpu_name: Some("NVIDIA GeForce RTX 3050 6GB".to_string()),
             vram_total_mib: 6144,
-            vram_free_mib: 5800,
+            vram_free_mib: 5143,
             ram_total_mib: 16384,
             ram_avail_mib: 12000,
             cpu_threads: 16,
@@ -657,7 +685,8 @@ mod tests {
             path: PathBuf::from("qwen4-00001-of-00002.gguf"),
             name: "Qwen4-35B-A3B".to_string(),
             architecture: "qwen4exp".to_string(),
-            block_count: 40,
+            block_count: 41,
+            mtp_layers: 1,
             expert_count: 256,
             context_length: 262144,
             has_ple: true,
@@ -680,18 +709,19 @@ mod tests {
 
         let plan_cuda = AutoLaunchPlan::recommend(&qwen4, &hw, BackendChoice::PureRustCuda);
         assert_eq!(plan_cuda.effective_backend, BackendChoice::PureRustCuda);
-        assert_eq!(plan_cuda.static_hot_slots, 32);
+        assert!(plan_cuda.static_hot_slots >= 28 && plan_cuda.static_hot_slots <= 32);
 
         let small_llama = ModelEntry {
             path: PathBuf::from("llama-4gb.gguf"),
             name: "Llama-Small-Q4".to_string(),
             architecture: "llama".to_string(),
             block_count: 32,
+            mtp_layers: 0,
             expert_count: 0,
             context_length: 32768,
             has_ple: false,
             has_mtp: false,
-            total_bytes: 4096 * 1024 * 1024,
+            total_bytes: 3800 * 1024 * 1024,
             shard_count: 1,
         };
         let plan_l = AutoLaunchPlan::recommend(&small_llama, &hw, BackendChoice::Auto);

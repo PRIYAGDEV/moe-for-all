@@ -387,6 +387,7 @@ impl MoeForAllApp {
             let predictor = PathBuf::from(r"traces\m1-predictor.json");
             let predictor_path = predictor.is_file().then_some(predictor);
             self.is_loading = true;
+            self.status_text = format!("Loading {}...", model.name);
             self.backend.send(AppCommand::LoadModel {
                 model,
                 plan,
@@ -483,14 +484,25 @@ impl MoeForAllApp {
                     } else {
                         Stroke::new(1.0_f32, BORDER_SUBTLE)
                     };
-                    let resp = egui::Frame::new()
+                    egui::Frame::new()
                         .fill(BG_CARD)
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(egui::Margin::same(8))
                         .stroke(border)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new(&m.name).strong().size(13.0));
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    RichText::new(&m.name).strong().size(13.0),
+                                )
+                                .clicked()
+                            {
+                                self.selected_idx = Some(idx);
+                                let plan =
+                                    AutoLaunchPlan::recommend(m, &self.hw, self.backend_choice);
+                                self.ctx_override = plan.ctx_len;
+                            }
                             ui.add_space(2.0);
                             ui.horizontal_wrapped(|ui| {
                                 egui::Frame::new()
@@ -526,11 +538,6 @@ impl MoeForAllApp {
                                 load_clicked = Some(idx);
                             }
                         });
-                    if resp.response.interact(egui::Sense::click()).clicked() {
-                        self.selected_idx = Some(idx);
-                        let plan = AutoLaunchPlan::recommend(m, &self.hw, self.backend_choice);
-                        self.ctx_override = plan.ctx_len;
-                    }
                     ui.add_space(6.0);
                 }
                 if let Some(idx) = load_clicked {
@@ -984,7 +991,14 @@ impl eframe::App for MoeForAllApp {
                     } else {
                         ("API Off".to_string(), TEXT_MUTED)
                     };
-                    egui::Frame::new()
+                    let api_tip = if self.api_enabled {
+                        format!("OpenAI + Ollama API listening on http://127.0.0.1:{}", self.api_port)
+                    } else {
+                        self.api_error
+                            .clone()
+                            .unwrap_or_else(|| "API server disabled".to_string())
+                    };
+                    let api_resp = egui::Frame::new()
                         .fill(api_col.linear_multiply(0.18))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(8, 4))
@@ -992,6 +1006,14 @@ impl eframe::App for MoeForAllApp {
                         .show(ui, |ui| {
                             ui.label(RichText::new(api_text).size(11.5).strong().color(api_col));
                         });
+                    if api_resp
+                        .response
+                        .interact(egui::Sense::click())
+                        .on_hover_text(api_tip)
+                        .clicked()
+                    {
+                        self.sidebar_tab = SidebarTab::ApiSettings;
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let tok_color = if self.is_generating {
@@ -1026,11 +1048,27 @@ impl eframe::App for MoeForAllApp {
                         } else {
                             0.0
                         };
-                        ui.add(
-                            egui::ProgressBar::new(ram_frac)
-                                .desired_width(120.0)
-                                .text(format!("RAM {:.1}/{:.1} GB", ram_used_gb, ram_total_gb)),
-                        );
+                        egui::Frame::new()
+                            .fill(BG_CARD)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "RAM {:.1}/{:.1} GB",
+                                            ram_used_gb, ram_total_gb
+                                        ))
+                                        .size(11.0)
+                                        .color(Color32::WHITE),
+                                    );
+                                    ui.add(
+                                        egui::ProgressBar::new(ram_frac)
+                                            .desired_width(116.0)
+                                            .desired_height(5.0),
+                                    );
+                                });
+                            });
 
                         ui.add_space(8.0);
 
@@ -1043,15 +1081,28 @@ impl eframe::App for MoeForAllApp {
                                 as f32
                                 / 1024.0;
                             let vram_frac = (vram_used_gb / vram_total_gb).clamp(0.0, 1.0);
-                            ui.add(
-                                egui::ProgressBar::new(vram_frac)
-                                    .desired_width(130.0)
-                                    .fill(ACCENT)
-                                    .text(format!(
-                                        "VRAM {:.1}/{:.1} GB",
-                                        vram_used_gb, vram_total_gb
-                                    )),
-                            );
+                            egui::Frame::new()
+                                .fill(BG_CARD)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "VRAM {:.1}/{:.1} GB",
+                                                vram_used_gb, vram_total_gb
+                                            ))
+                                            .size(11.0)
+                                            .color(Color32::WHITE),
+                                        );
+                                        ui.add(
+                                            egui::ProgressBar::new(vram_frac)
+                                                .desired_width(116.0)
+                                                .desired_height(5.0)
+                                                .fill(ACCENT),
+                                        );
+                                    });
+                                });
                         } else {
                             ui.label(RichText::new("CPU-Only").size(12.0).color(TEXT_MUTED));
                         }

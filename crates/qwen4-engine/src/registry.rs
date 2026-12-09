@@ -43,13 +43,18 @@ impl HardwareProfile {
 }
 
 fn query_nvidia_smi() -> (Option<String>, u64, u64) {
-    let Ok(output) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=name,memory.total,memory.free",
-            "--format=csv,noheader,nounits",
-        ])
-        .output()
-    else {
+    let mut cmd = Command::new("nvidia-smi");
+    cmd.args([
+        "--query-gpu=name,memory.total,memory.free",
+        "--format=csv,noheader,nounits",
+    ])
+    .stdin(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(output) = cmd.output() else {
         return (None, 0, 0);
     };
     if !output.status.success() {

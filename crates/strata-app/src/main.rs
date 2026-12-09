@@ -1,7 +1,7 @@
 //! MOE FOR ALL — Native pure-Rust multi-model MoE + Dense LLM studio with
 //! Local OpenAI + Ollama HTTP API (`127.0.0.1:11435`) and Hugging Face GGUF Hub.
 
-#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod api_server;
 mod backend;
@@ -1303,12 +1303,200 @@ fn apply_strata_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let vx = bx - ax;
+    let vy = by - ay;
+    let wx = px - ax;
+    let wy = py - ay;
+    let len_sq = vx * vx + vy * vy;
+    let t = if len_sq > 0.0 {
+        ((wx * vx + wy * vy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = ax + t * vx;
+    let cy = ay + t * vy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+fn alpha_blend(dst: [u8; 4], src: [u8; 3], src_a: f32) -> [u8; 4] {
+    let a = src_a.clamp(0.0, 1.0);
+    let inv = 1.0 - a;
+    let out_r = (src[0] as f32 * a + dst[0] as f32 * inv).round() as u8;
+    let out_g = (src[1] as f32 * a + dst[1] as f32 * inv).round() as u8;
+    let out_b = (src[2] as f32 * a + dst[2] as f32 * inv).round() as u8;
+    let out_a = ((dst[3] as f32 / 255.0 + a * (1.0 - dst[3] as f32 / 255.0)) * 255.0)
+        .round()
+        .clamp(0.0, 255.0) as u8;
+    [out_r, out_g, out_b, out_a]
+}
+
+/// Generate a crisp 64x64 RGBA icon (`#0D1117` rounded square, `#3B82F6`/`#38BDF8`
+/// stylized MoE routing mesh / "M" emblem).
+fn build_app_icon_rgba() -> Vec<u8> {
+    const SIZE: usize = 64;
+    let mut rgba = vec![0u8; SIZE * SIZE * 4];
+    let radius = 14.0_f32;
+    let half = 32.0_f32;
+    let box_half = 30.0_f32;
+
+    // Keyframe points of the MoE "M" routing emblem
+    let p_bl = (15.0_f32, 47.0_f32);
+    let p_tl = (15.0_f32, 18.0_f32);
+    let p_mid = (32.0_f32, 36.0_f32);
+    let p_tr = (49.0_f32, 18.0_f32);
+    let p_br = (49.0_f32, 47.0_f32);
+    let p_top_hub = (32.0_f32, 14.0_f32);
+
+    let main_segs = [
+        (p_bl, p_tl),
+        (p_tl, p_mid),
+        (p_mid, p_tr),
+        (p_tr, p_br),
+    ];
+    let mesh_segs = [
+        (p_tl, p_top_hub),
+        (p_top_hub, p_tr),
+        (p_top_hub, p_mid),
+        (p_bl, p_mid),
+        (p_mid, p_br),
+    ];
+    let nodes = [p_bl, p_tl, p_mid, p_tr, p_br, p_top_hub];
+
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let px = x as f32 + 0.5;
+            let py = y as f32 + 0.5;
+
+            // Signed distance to rounded rectangle
+            let dx = (px - half).abs() - (box_half - radius);
+            let dy = (py - half).abs() - (box_half - radius);
+            let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt()
+                + dx.min(0.0).max(dy.min(0.0))
+                - radius;
+            let bg_cov = (0.75 - outside).clamp(0.0, 1.0);
+            if bg_cov <= 0.0 {
+                continue;
+            }
+
+            let mut pixel = [0x0D_u8, 0x11_u8, 0x17_u8, (bg_cov * 255.0).round() as u8];
+
+            // Subtle glowing outer border inside rounded edge
+            if outside > -2.2 && outside < 0.6 {
+                let border_a = (1.0 - (outside + 1.1).abs() / 1.4).clamp(0.0, 1.0) * 0.75;
+                pixel = alpha_blend(pixel, [0x3B, 0x82, 0xF6], border_a * bg_cov);
+            }
+
+            // Secondary MoE routing lines (dim electric blue)
+            let mut d_mesh = f32::MAX;
+            for &(a, b) in &mesh_segs {
+                d_mesh = d_mesh.min(dist_to_segment(px, py, a.0, a.1, b.0, b.1));
+            }
+            if d_mesh < 1.8 {
+                let a = (1.3 - d_mesh).clamp(0.0, 1.0) * 0.45;
+                pixel = alpha_blend(pixel, [0x38, 0xBD, 0xF8], a);
+            }
+
+            // Primary "M" stroke (electric blue -> cyan vertical gradient)
+            let mut d_main = f32::MAX;
+            for &(a, b) in &main_segs {
+                d_main = d_main.min(dist_to_segment(px, py, a.0, a.1, b.0, b.1));
+            }
+            if d_main < 3.4 {
+                let cov = (2.8 - d_main).clamp(0.0, 1.0);
+                let t = ((py - 14.0) / 34.0).clamp(0.0, 1.0);
+                let r = ((0x38 as f32) + ((0x3B as f32) - (0x38 as f32)) * t) as u8;
+                let g = ((0xBD as f32) + ((0x82 as f32) - (0xBD as f32)) * t) as u8;
+                let b = ((0xF8 as f32) + ((0xF6 as f32) - (0xF8 as f32)) * t) as u8;
+                pixel = alpha_blend(pixel, [r, g, b], cov);
+            }
+
+            // Expert/router nodes
+            for (idx, &(nx, ny)) in nodes.iter().enumerate() {
+                let d_node = ((px - nx).powi(2) + (py - ny).powi(2)).sqrt();
+                let rad = if idx == 2 || idx == 5 { 3.8 } else { 3.1 };
+                if d_node < rad + 1.2 {
+                    let cov = (rad + 0.6 - d_node).clamp(0.0, 1.0);
+                    let col = if idx == 2 || idx == 5 {
+                        [0xE0, 0xF2, 0xFE]
+                    } else {
+                        [0x38, 0xBD, 0xF8]
+                    };
+                    pixel = alpha_blend(pixel, col, cov);
+                }
+            }
+
+            let off = (y * SIZE + x) * 4;
+            rgba[off..off + 4].copy_from_slice(&pixel);
+        }
+    }
+    rgba
+}
+
+fn build_app_icon_data() -> egui::IconData {
+    egui::IconData {
+        rgba: build_app_icon_rgba(),
+        width: 64,
+        height: 64,
+    }
+}
+
+#[cfg(test)]
+fn encode_ico_32bpp(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_mask_bytes = ((w + 31) / 32) * 4;
+    let and_mask_size = row_mask_bytes * h;
+    let dib_size = 40 + (w * h * 4) + and_mask_size;
+    let mut ico = Vec::with_capacity(22 + dib_size);
+
+    // ICONDIR (6 bytes)
+    ico.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // type = ICO
+    ico.extend_from_slice(&1u16.to_le_bytes()); // count = 1
+
+    // ICONDIRENTRY (16 bytes)
+    ico.push(if width >= 256 { 0 } else { width as u8 });
+    ico.push(if height >= 256 { 0 } else { height as u8 });
+    ico.push(0); // color count
+    ico.push(0); // reserved
+    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // bit count
+    ico.extend_from_slice(&(dib_size as u32).to_le_bytes());
+    ico.extend_from_slice(&22u32.to_le_bytes()); // image offset
+
+    // BITMAPINFOHEADER (40 bytes)
+    ico.extend_from_slice(&40u32.to_le_bytes()); // biSize
+    ico.extend_from_slice(&(width as i32).to_le_bytes());
+    ico.extend_from_slice(&((height * 2) as i32).to_le_bytes()); // XOR + AND mask height
+    ico.extend_from_slice(&1u16.to_le_bytes()); // planes
+    ico.extend_from_slice(&32u16.to_le_bytes()); // bpp
+    ico.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    ico.extend_from_slice(&((w * h * 4) as u32).to_le_bytes());
+    ico.extend_from_slice(&[0u8; 16]); // ppm / colors
+
+    // Bottom-up BGRA pixels
+    for y in (0..h).rev() {
+        for x in 0..w {
+            let off = (y * w + x) * 4;
+            ico.push(rgba[off + 2]);
+            ico.push(rgba[off + 1]);
+            ico.push(rgba[off]);
+            ico.push(rgba[off + 3]);
+        }
+    }
+    ico.resize(ico.len() + and_mask_size, 0u8);
+    ico
+}
+
 fn main() -> eframe::Result<()> {
+    let icon = std::sync::Arc::new(build_app_icon_data());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([960.0, 620.0])
-            .with_title("MOE FOR ALL"),
+            .with_title("MOE FOR ALL")
+            .with_icon(icon),
         ..Default::default()
     };
     eframe::run_native(
@@ -1337,5 +1525,31 @@ mod tests {
                 MessageSegment::Text("Outro."),
             ]
         );
+    }
+
+    #[test]
+    fn app_icon_and_ico_generation_are_valid() {
+        let icon = build_app_icon_data();
+        assert_eq!(icon.width, 64);
+        assert_eq!(icon.height, 64);
+        assert_eq!(icon.rgba.len(), 64 * 64 * 4);
+        // Corners transparent outside rounded square, center opaque
+        assert_eq!(icon.rgba[3], 0);
+        let center_a = icon.rgba[(32 * 64 + 32) * 4 + 3];
+        assert_eq!(center_a, 255);
+
+        let ico = encode_ico_32bpp(&icon.rgba, 64, 64);
+        assert_eq!(&ico[0..6], &[0, 0, 1, 0, 1, 0]);
+        assert_eq!(ico[6], 64);
+        assert_eq!(ico[7], 64);
+
+        let ico_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("moe-for-all.ico");
+        if let Some(parent) = ico_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&ico_path, &ico).unwrap();
+        assert!(ico_path.is_file());
     }
 }

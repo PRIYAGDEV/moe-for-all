@@ -12,6 +12,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const TURBO_BACKEND_PORT: u16 = 18080;
+const CORS_HEADERS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
 
 /// Live model state visible to incoming API requests.
 #[derive(Debug, Clone, Default)]
@@ -226,6 +227,7 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<RwLock<ApiSharedState>>
     let path = raw_path.split('?').next().unwrap_or(raw_path);
 
     let mut content_length = 0usize;
+    let mut anthropic_version: Option<String> = None;
     let mut header_line = String::new();
     loop {
         header_line.clear();
@@ -236,6 +238,8 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<RwLock<ApiSharedState>>
         if let Some((k, v)) = header_line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse::<usize>().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("anthropic-version") {
+                anthropic_version = Some(v.trim().to_string());
             }
         }
     }
@@ -247,8 +251,9 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<RwLock<ApiSharedState>>
     }
 
     if method == "OPTIONS" {
-        let hdr = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let hdr = build_options_response();
         let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.flush();
         return;
     }
 
@@ -271,7 +276,19 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<RwLock<ApiSharedState>>
             write_json_response(&mut stream, 200, &val);
         }
         ("POST", "/v1/chat/completions") => {
-            handle_openai_chat(&mut stream, &body, shared);
+            proxy_upstream_post(&mut stream, &body, shared, "/v1/chat/completions", None);
+        }
+        ("POST", "/v1/completions") => {
+            proxy_upstream_post(&mut stream, &body, shared, "/v1/completions", None);
+        }
+        ("POST", "/v1/messages") => {
+            proxy_upstream_post(
+                &mut stream,
+                &body,
+                shared,
+                "/v1/messages",
+                anthropic_version.as_deref(),
+            );
         }
         ("POST", "/api/chat") | ("POST", "/api/generate") => {
             handle_ollama_endpoint(&mut stream, &body, shared);
@@ -284,6 +301,14 @@ fn handle_connection(mut stream: TcpStream, shared: &Arc<RwLock<ApiSharedState>>
             );
         }
     }
+}
+
+/// Build an HTTP/1.1 `204 No Content` CORS preflight response.
+pub fn build_options_response() -> String {
+    format!(
+        "HTTP/1.1 204 No Content\r\n{}Content-Length: 0\r\nConnection: close\r\n\r\n",
+        CORS_HEADERS
+    )
 }
 
 fn check_turbo_ready(shared: &Arc<RwLock<ApiSharedState>>) -> Result<String, (u16, Value)> {
@@ -313,10 +338,12 @@ fn check_turbo_ready(shared: &Arc<RwLock<ApiSharedState>>) -> Result<String, (u1
         .unwrap_or_else(|| "default".to_string()))
 }
 
-fn handle_openai_chat(
+fn proxy_upstream_post(
     client: &mut TcpStream,
     body: &[u8],
     shared: &Arc<RwLock<ApiSharedState>>,
+    upstream_path: &str,
+    anthropic_version: Option<&str>,
 ) {
     if let Err((code, err_val)) = check_turbo_ready(shared) {
         write_json_response(client, code, &err_val);
@@ -332,17 +359,17 @@ fn handle_openai_chat(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let url = format!("http://127.0.0.1:{}/v1/chat/completions", TURBO_BACKEND_PORT);
+    let url = format!("http://127.0.0.1:{}{}", TURBO_BACKEND_PORT, upstream_path);
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(120))
         .build();
     let payload = serde_json::to_string(&req_json).unwrap_or_default();
-    let resp = match agent
-        .post(&url)
-        .set("Content-Type", "application/json")
-        .send_string(&payload)
-    {
+    let mut req = agent.post(&url).set("Content-Type", "application/json");
+    if let Some(ver) = anthropic_version {
+        req = req.set("anthropic-version", ver);
+    }
+    let resp = match req.send_string(&payload) {
         Ok(r) => r,
         Err(e) => {
             write_json_response(
@@ -355,7 +382,10 @@ fn handle_openai_chat(
     };
 
     if is_stream {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
+            CORS_HEADERS
+        );
         if client.write_all(hdr.as_bytes()).is_err() {
             return;
         }
@@ -427,7 +457,10 @@ fn handle_ollama_endpoint(
     };
 
     if is_stream {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
+            CORS_HEADERS
+        );
         if client.write_all(hdr.as_bytes()).is_err() {
             return;
         }
@@ -533,9 +566,10 @@ fn write_json_response(stream: &mut TcpStream, code: u16, val: &Value) {
 
 fn write_raw_json(stream: &mut TcpStream, code: u16, json_body: &str) {
     let resp = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\n{}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
         code,
         status_reason(code),
+        CORS_HEADERS,
         json_body.len(),
         json_body
     );
@@ -629,5 +663,51 @@ mod tests {
         assert!(!is_chat2);
         assert_eq!(oai2["messages"][0]["role"], "system");
         assert_eq!(oai2["messages"][1]["content"], "Reverse a linked list");
+    }
+
+    #[test]
+    fn options_cors_preflight_and_agent_routes_dispatch() {
+        let opt = build_options_response();
+        assert!(opt.starts_with("HTTP/1.1 204 No Content\r\n"));
+        assert!(opt.contains("Access-Control-Allow-Origin: *\r\n"));
+        assert!(opt.contains("Access-Control-Allow-Headers: *\r\n"));
+        assert!(opt.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"));
+
+        // Find a free ephemeral port cleanly
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let shared = Arc::new(RwLock::new(ApiSharedState::default()));
+        let mut srv = ApiServerHandle::start(port, shared).unwrap();
+
+        let send_raw = |req: &str| -> String {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        let r_opt = send_raw("OPTIONS /v1/messages HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(r_opt.starts_with("HTTP/1.1 204 No Content"));
+        assert!(r_opt.contains("Access-Control-Allow-Origin: *"));
+        assert!(r_opt.contains("Access-Control-Allow-Headers: *"));
+        assert!(r_opt.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS"));
+
+        // POST /v1/messages and POST /v1/completions route to proxy_upstream_post (503 when no model loaded, NOT 404)
+        let r_msg = send_raw(
+            "POST /v1/messages HTTP/1.1\r\nHost: localhost\r\nanthropic-version: 2023-06-01\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_msg.starts_with("HTTP/1.1 503 Service Unavailable"));
+        assert!(r_msg.contains("Access-Control-Allow-Headers: *"));
+
+        let r_comp = send_raw(
+            "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_comp.starts_with("HTTP/1.1 503 Service Unavailable"));
+        assert!(r_comp.contains("No model loaded"));
+
+        srv.stop();
     }
 }

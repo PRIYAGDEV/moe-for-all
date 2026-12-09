@@ -628,6 +628,7 @@ fn launch_turbo_server(
         .arg(plan.n_gpu_layers.to_string())
         .arg("-fa")
         .arg("on")
+        .arg("--jinja")
         .arg("-ctk")
         .arg(&plan.ctk)
         .arg("-ctv")

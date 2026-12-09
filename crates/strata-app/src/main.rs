@@ -798,8 +798,16 @@ impl MoeForAllApp {
     }
 
     fn render_api_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::ScrollArea::vertical()
+            .id_salt("api_settings_scroll")
+            .show(ui, |ui| {
+                self.render_api_settings_inner(ui, ctx);
+            });
+    }
+
+    fn render_api_settings_inner(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.label(
-            RichText::new("Local OpenAI + Ollama API")
+            RichText::new("Local OpenAI + Ollama + Anthropic API")
                 .strong()
                 .size(13.5),
         );
@@ -834,10 +842,56 @@ impl MoeForAllApp {
                     ui.label(RichText::new(err).size(11.0).color(DANGER));
                 } else {
                     ui.label(
-                        RichText::new("Routes: /health, /v1/models, /v1/chat/completions, /api/tags, /api/chat, /api/generate")
+                        RichText::new("Routes: /health, /v1/models, /v1/chat/completions, /v1/completions, /v1/messages, /api/tags, /api/chat, /api/generate")
                             .size(10.5)
                             .color(TEXT_MUTED),
                     );
+                }
+            });
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("Agent Setup Snippets").strong().size(13.5));
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(8))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let model_id = self
+                    .active_model
+                    .as_deref()
+                    .unwrap_or("Qwen4-35B-A3B");
+                let claude_cmd = format!(
+                    "ANTHROPIC_BASE_URL=http://127.0.0.1:{} ANTHROPIC_AUTH_TOKEN=moe-for-all claude --model {}",
+                    self.api_port, model_id
+                );
+                let openai_url = format!("http://127.0.0.1:{}/v1", self.api_port);
+                let ollama_url = format!("http://127.0.0.1:{}", self.api_port);
+
+                for (title, snippet) in [
+                    ("Claude Code", claude_cmd.as_str()),
+                    ("Cline / Kilo / OpenCode", openai_url.as_str()),
+                    ("Ollama clients", ollama_url.as_str()),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(title).strong().size(11.5));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("Copy").clicked() {
+                                ui.ctx().copy_text(snippet.to_string());
+                                self.copied_flash_until = Some(
+                                    Instant::now() + std::time::Duration::from_secs(2),
+                                );
+                            }
+                        });
+                    });
+                    ui.label(
+                        RichText::new(snippet)
+                            .monospace()
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
                 }
             });
 

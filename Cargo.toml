@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["crates/qwen4-core", "crates/qwen4-bench", "crates/qwen4-engine", "crates/strata-app"]

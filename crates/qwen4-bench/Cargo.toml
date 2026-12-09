@@ -1,0 +1,15 @@
+[package]
+name = "qwen4-bench"
+version = "0.1.0"
+edition = "2021"
+description = "Measurement harness for the Qwen4 Rust engine: GGUF inspect + llama.cpp server benchmark"
+
+[features]
+default = []
+cuda = ["qwen4-engine/cuda"]
+
+[dependencies]
+qwen4-core = { path = "../qwen4-core" }
+qwen4-engine = { path = "../qwen4-engine" }
+serde_json = "1"
+ureq = { version = "2", default-features = false }

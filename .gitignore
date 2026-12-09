@@ -1,0 +1,8 @@
+/target
+*.gguf
+*.bin
+*.log
+*.exe
+traces/*.jsonl
+.DS_Store
+Thumbs.db

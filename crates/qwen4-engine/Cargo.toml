@@ -1,0 +1,19 @@
+[package]
+name = "qwen4-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust split-GGUF mmap loader, ggml dequantizers, and inference runtime for Qwen4-35B-A3B"
+
+[features]
+default = []
+cuda = ["candle-core/cuda"]
+
+[dependencies]
+qwen4-core = { path = "../qwen4-core" }
+candle-core = "0.11.1"
+memmap2 = "0.9"
+half = "2"
+fancy-regex = "0.17"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

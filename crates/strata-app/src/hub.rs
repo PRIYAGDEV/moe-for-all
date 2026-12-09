@@ -1032,6 +1032,179 @@ fn download_hf_group(
     Ok(target_dir)
 }
 
+type ReleaseAsset = (String, String, Option<String>);
+
+/// Select Windows x64 `llama.cpp` release assets from GitHub `/releases?per_page=10` JSON.
+///
+/// Iterates through the releases array and picks the first release containing a matching
+/// Windows x64 binary zip (`*bin-win-cuda-12.4-x64.zip` or `*bin-win-cuda-*-x64.zip` when
+/// `prefer_cuda`, plus its matching `cudart-llama-bin-win-cuda-*.zip` if present; or
+/// `*bin-win-cpu-x64.zip` / `*bin-win-avx2-x64.zip` / `*bin-win-vulkan-x64.zip` fallback).
+pub fn select_llama_release_assets(
+    releases_json: &str,
+    prefer_cuda: bool,
+) -> Result<Vec<ReleaseAsset>, String> {
+    let val: Value = serde_json::from_str(releases_json)
+        .map_err(|e| format!("invalid GitHub releases JSON: {}", e))?;
+    let releases = val
+        .as_array()
+        .ok_or_else(|| "GitHub releases JSON was not an array".to_string())?;
+
+    for release in releases {
+        if release.get("draft").and_then(|v| v.as_bool()) == Some(true) {
+            continue;
+        }
+        let Some(assets) = release.get("assets").and_then(|v| v.as_array()) else {
+            continue;
+        };
+
+        let find_asset = |pred: &dyn Fn(&str) -> bool| -> Option<ReleaseAsset> {
+            for a in assets {
+                let Some(name) = a.get("name").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if pred(&name.to_ascii_lowercase()) {
+                    let url = a
+                        .get("browser_download_url")
+                        .and_then(|v| v.as_str())?
+                        .to_string();
+                    let digest = a
+                        .get("digest")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    return Some((name.to_string(), url, digest));
+                }
+            }
+            None
+        };
+
+        let mut selected = Vec::new();
+        if prefer_cuda {
+            let cuda_zip = find_asset(&|n| {
+                !n.starts_with("cudart-") && n.ends_with("bin-win-cuda-12.4-x64.zip")
+            })
+            .or_else(|| {
+                find_asset(&|n| {
+                    !n.starts_with("cudart-")
+                        && n.contains("bin-win-cuda-")
+                        && n.ends_with("-x64.zip")
+                })
+            });
+
+            if let Some(cuda_asset) = cuda_zip {
+                let cuda_lower = cuda_asset.0.to_ascii_lowercase();
+                let cudart_suffix = cuda_lower
+                    .split_once("bin-win-cuda-")
+                    .map(|(_, rest)| format!("cudart-llama-bin-win-cuda-{}", rest));
+                let cudart_zip = cudart_suffix
+                    .as_deref()
+                    .and_then(|expected| find_asset(&|n| n == expected))
+                    .or_else(|| {
+                        find_asset(&|n| {
+                            n.starts_with("cudart-llama-bin-win-cuda-") && n.ends_with("-x64.zip")
+                        })
+                    });
+
+                selected.push(cuda_asset);
+                if let Some(cudart) = cudart_zip {
+                    selected.push(cudart);
+                }
+                return Ok(selected);
+            }
+        }
+
+        if let Some(fallback_zip) = find_asset(&|n| {
+            !n.starts_with("cudart-") && n.ends_with("bin-win-cpu-x64.zip")
+        })
+        .or_else(|| {
+            find_asset(&|n| !n.starts_with("cudart-") && n.ends_with("bin-win-avx2-x64.zip"))
+        })
+        .or_else(|| {
+            find_asset(&|n| !n.starts_with("cudart-") && n.ends_with("bin-win-vulkan-x64.zip"))
+        }) {
+            selected.push(fallback_zip);
+            return Ok(selected);
+        }
+    }
+
+    Err("No matching Windows x64 llama.cpp binary zip found in recent releases.".to_string())
+}
+
+fn parse_sha256_hex(digest: &str) -> Result<String, String> {
+    let trimmed = digest.trim();
+    let hex_part = if let Some(rest) = trimmed.strip_prefix("sha256:") {
+        rest.trim()
+    } else if let Some(rest) = trimmed.strip_prefix("SHA256:") {
+        rest.trim()
+    } else if trimmed.contains(':') {
+        return Err(format!("Unsupported digest algorithm '{}'", trimmed));
+    } else {
+        trimmed
+    };
+    if hex_part.len() != 64 || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Invalid SHA-256 digest '{}'", digest));
+    }
+    Ok(hex_part.to_ascii_lowercase())
+}
+
+/// Verify a downloaded file against a GitHub asset SHA-256 digest (`"sha256:<hex>"` or `<hex>`).
+pub fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+
+    let expected = parse_sha256_hex(expected_digest)?;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("failed to open {} for SHA-256: {}", path.display(), e))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed to read {} for SHA-256: {}", path.display(), e))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let hash = hasher.finalize();
+    let mut actual = String::with_capacity(64);
+    for b in hash {
+        use std::fmt::Write;
+        let _ = write!(&mut actual, "{:02x}", b);
+    }
+    if actual != expected {
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {}, got {}",
+            path.display(),
+            expected,
+            actual
+        ));
+    }
+    Ok(())
+}
+
+fn lookup_selected_asset_sizes(releases_json: &str, selected: &[ReleaseAsset]) -> u64 {
+    let Ok(Value::Array(releases)) = serde_json::from_str::<Value>(releases_json) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for (name, url, _) in selected {
+        'outer: for rel in &releases {
+            if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
+                for a in assets {
+                    let a_name = a.get("name").and_then(|v| v.as_str());
+                    let a_url = a.get("browser_download_url").and_then(|v| v.as_str());
+                    if a_name == Some(name.as_str()) && a_url == Some(url.as_str()) {
+                        total += a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+    total
+}
+
 fn auto_fetch_turbo_runtime(
     has_nvidia_gpu: bool,
     cancel: &AtomicBool,
@@ -1043,72 +1216,23 @@ fn auto_fetch_turbo_runtime(
         ctx.request_repaint();
     };
 
-    emit_status("Querying latest llama.cpp release...");
+    emit_status("Querying recent llama.cpp releases...");
     let raw = run_curl_stdout(
         &["-H", "User-Agent: MoE-For-All"],
-        "https://api.github.com/repos/ggml-org/llama.cpp/releases/latest",
+        "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
         None,
     )?;
-    let val: Value =
-        serde_json::from_slice(&raw).map_err(|e| format!("invalid GitHub release JSON: {}", e))?;
-    let assets = val
-        .get("assets")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "release JSON missing assets".to_string())?;
-
-    let mut urls: Vec<(String, String, u64)> = Vec::new();
-    let find_asset = |pred: &dyn Fn(&str) -> bool| -> Option<(String, String, u64)> {
-        for a in assets {
-            let Some(name) = a.get("name").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if pred(&name.to_ascii_lowercase()) {
-                let url = a
-                    .get("browser_download_url")
-                    .and_then(|v| v.as_str())?
-                    .to_string();
-                let sz = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                return Some((name.to_string(), url, sz));
-            }
-        }
-        None
-    };
-
-    if has_nvidia_gpu {
-        if let Some(cuda_zip) = find_asset(&|n| {
-            n.ends_with(".zip")
-                && n.contains("win-cuda")
-                && (n.contains("x64") || n.contains("win64"))
-                && !n.starts_with("cudart-")
-        }) {
-            urls.push(cuda_zip);
-        }
-        if let Some(cudart_zip) =
-            find_asset(&|n| n.ends_with(".zip") && n.starts_with("cudart-") && n.contains("win-cuda"))
-        {
-            urls.push(cudart_zip);
-        }
-    }
-    if urls.is_empty() {
-        if let Some(cpu_zip) =
-            find_asset(&|n| n.ends_with(".zip") && n.contains("bin-win-cpu-x64"))
-        {
-            urls.push(cpu_zip);
-        }
-    }
-    if urls.is_empty() {
-        return Err(
-            "No matching Windows x64 llama.cpp binary zip found in latest release.".to_string(),
-        );
-    }
+    let releases_json = std::str::from_utf8(&raw)
+        .map_err(|e| format!("GitHub releases response was not valid UTF-8: {}", e))?;
+    let selected = select_llama_release_assets(releases_json, has_nvidia_gpu)?;
 
     let install_dir = runtime_install_dir();
     std::fs::create_dir_all(&install_dir)
         .map_err(|e| format!("failed to create {}: {}", install_dir.display(), e))?;
-    let total_bytes: u64 = urls.iter().map(|(_, _, sz)| *sz).sum();
+    let total_bytes = lookup_selected_asset_sizes(releases_json, &selected);
     let mut prior = 0u64;
 
-    for (name, url, _) in urls {
+    for (name, url, digest) in selected {
         validate_single_filename(&name)?;
         validate_download_url(&url)?;
         emit_status(&format!("Downloading {}...", name));
@@ -1125,6 +1249,14 @@ fn auto_fetch_turbo_runtime(
             ctx,
         )?;
         prior += got;
+
+        if let Some(expected_digest) = digest.as_deref() {
+            emit_status(&format!("Verifying SHA-256 of {}...", name));
+            if let Err(err) = verify_file_sha256(&zip_path, expected_digest) {
+                let _ = std::fs::remove_file(&zip_path);
+                return Err(err);
+            }
+        }
 
         emit_status(&format!("Validating {}...", name));
         validate_zip_file(&zip_path)?;
@@ -1332,5 +1464,95 @@ mod tests {
 
         let evil_zip = build_synthetic_zip("../../Windows/System32/evil.exe");
         assert!(validate_zip_reader(std::io::Cursor::new(evil_zip)).is_err());
+    }
+
+    #[test]
+    fn select_llama_release_assets_skips_tag_without_windows_zips() {
+        let releases_json = r#"[
+            {
+                "tag_name": "v1.1.1",
+                "draft": false,
+                "assets": [
+                    {
+                        "name": "llama-v1.1.1-linux-x64.tar.gz",
+                        "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/v1.1.1/llama-v1.1.1-linux-x64.tar.gz",
+                        "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+                    }
+                ]
+            },
+            {
+                "tag_name": "b13070",
+                "draft": false,
+                "assets": [
+                    {
+                        "name": "cudart-llama-bin-win-cuda-13.5-arm64.zip",
+                        "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13070/cudart-llama-bin-win-cuda-13.5-arm64.zip",
+                        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    },
+                    {
+                        "name": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+                        "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13070/cudart-llama-bin-win-cuda-12.4-x64.zip",
+                        "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                    },
+                    {
+                        "name": "llama-b13070-bin-win-cpu-x64.zip",
+                        "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13070/llama-b13070-bin-win-cpu-x64.zip",
+                        "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                    },
+                    {
+                        "name": "llama-b13070-bin-win-cuda-12.4-x64.zip",
+                        "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13070/llama-b13070-bin-win-cuda-12.4-x64.zip",
+                        "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                    }
+                ]
+            }
+        ]"#;
+
+        let cuda_selected = select_llama_release_assets(releases_json, true).unwrap();
+        assert_eq!(
+            cuda_selected,
+            vec![
+                (
+                    "llama-b13070-bin-win-cuda-12.4-x64.zip".to_string(),
+                    "https://github.com/ggml-org/llama.cpp/releases/download/b13070/llama-b13070-bin-win-cuda-12.4-x64.zip".to_string(),
+                    Some("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string()),
+                ),
+                (
+                    "cudart-llama-bin-win-cuda-12.4-x64.zip".to_string(),
+                    "https://github.com/ggml-org/llama.cpp/releases/download/b13070/cudart-llama-bin-win-cuda-12.4-x64.zip".to_string(),
+                    Some("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+                ),
+            ]
+        );
+
+        let cpu_selected = select_llama_release_assets(releases_json, false).unwrap();
+        assert_eq!(
+            cpu_selected,
+            vec![(
+                "llama-b13070-bin-win-cpu-x64.zip".to_string(),
+                "https://github.com/ggml-org/llama.cpp/releases/download/b13070/llama-b13070-bin-win-cpu-x64.zip".to_string(),
+                Some("sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string()),
+            )]
+        );
+    }
+
+    #[test]
+    fn verify_file_sha256_accepts_match_and_rejects_mismatch() {
+        let dir = std::env::temp_dir().join("moe_for_all_sha256_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let file_path = dir.join("sample.bin");
+        std::fs::write(&file_path, b"abc").unwrap();
+
+        // NIST SHA-256("abc")
+        let expected = "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_file_sha256(&file_path, expected).is_ok());
+        assert!(verify_file_sha256(
+            &file_path,
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        )
+        .is_err());
+
+        let _ = std::fs::remove_file(&file_path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -134,6 +134,27 @@ pub fn parse_sse_delta(line: &str) -> Option<String> {
     None
 }
 
+/// Extract `(predicted_n, predicted_per_second)` from a final `llama-server`
+/// SSE JSON chunk when `timings` is included.
+pub fn parse_sse_timings(line: &str) -> Option<(usize, f64)> {
+    let trimmed = line.trim();
+    let payload = trimmed.strip_prefix("data:")?.trim();
+    if payload.is_empty() || payload == "[DONE]" {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(payload).ok()?;
+    let timings = val.get("timings")?;
+    let tps = timings.get("predicted_per_second")?.as_f64()?;
+    if tps <= 0.0 {
+        return None;
+    }
+    let n = timings
+        .get("predicted_n")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as usize;
+    Some((n, tps))
+}
+
 /// Format multi-turn `messages` into a model-appropriate chat prompt for
 /// in-process pure-Rust `generate_streaming`.
 pub fn format_chat_prompt(messages: &[ChatMessage], architecture: &str) -> String {
@@ -716,7 +737,8 @@ fn stream_turbo_chat(
     let mut reader = BufReader::new(resp.into_reader());
     let mut line = String::new();
     let mut tokens = 0usize;
-    let t0 = Instant::now();
+    let mut first_token_at: Option<Instant> = None;
+    let mut reported_timings: Option<(usize, f64)> = None;
 
     loop {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -732,14 +754,27 @@ fn stream_turbo_chat(
         if line.trim() == "data: [DONE]" {
             break;
         }
+        if let Some((pred_n, pred_tps)) = parse_sse_timings(&line) {
+            reported_timings = Some((pred_n, pred_tps));
+        }
         if let Some(delta) = parse_sse_delta(&line) {
+            if first_token_at.is_none() {
+                first_token_at = Some(Instant::now());
+            }
             tokens += 1;
             emit(event_tx, ctx, AppEvent::TokenDelta(delta));
         }
     }
 
-    let elapsed = t0.elapsed().as_secs_f64().max(1e-9);
-    Ok((tokens, tokens as f64 / elapsed))
+    if let Some((pred_n, pred_tps)) = reported_timings {
+        return Ok((pred_n.max(tokens), pred_tps));
+    }
+    let decode_secs = first_token_at
+        .map(|t| t.elapsed().as_secs_f64())
+        .unwrap_or(0.0)
+        .max(1e-6);
+    let decode_tokens = tokens.saturating_sub(1).max(if tokens > 0 { 1 } else { 0 });
+    Ok((tokens, decode_tokens as f64 / decode_secs))
 }
 
 #[cfg(test)]
@@ -758,6 +793,13 @@ mod tests {
         assert_eq!(parse_sse_delta(": keep-alive"), None);
         assert_eq!(parse_sse_delta(""), None);
         assert_eq!(parse_sse_delta("data: {broken json"), None);
+    }
+
+    #[test]
+    fn parse_sse_timings_extracts_predicted_per_second() {
+        let chunk = r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"timings":{"predicted_n":14,"predicted_per_second":21.84}}"#;
+        assert_eq!(parse_sse_timings(chunk), Some((14, 21.84)));
+        assert_eq!(parse_sse_timings("data: [DONE]"), None);
     }
 
     #[test]

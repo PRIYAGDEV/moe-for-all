@@ -347,8 +347,8 @@ fn extract_bearer(val: &str) -> Option<&str> {
 
 fn handle_connection(mut stream: TcpStream, shared: &Arc<RwLock<ApiSharedState>>) {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
 
     let Ok(read_clone) = stream.try_clone() else {
         return;
@@ -582,10 +582,77 @@ fn check_turbo_ready(shared: &Arc<RwLock<ApiSharedState>>) -> Result<String, (u1
         .unwrap_or_else(|| "default".to_string()))
 }
 
+fn build_upstream_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_write(Duration::from_secs(60))
+        .timeout_read(Duration::from_secs(300))
+        .build()
+}
+
+fn write_upstream_error(
+    client: &mut TcpStream,
+    url: &str,
+    err: ureq::Error,
+    origin: Option<&str>,
+) {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            let status = if code >= 400 { code } else { 502 };
+            let body = resp.into_string().unwrap_or_default();
+            let trimmed = body.trim();
+            if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok() {
+                write_raw_json(client, status, trimmed, origin);
+            } else {
+                let msg = if trimmed.is_empty() {
+                    format!("upstream {} returned HTTP {}", url, code)
+                } else {
+                    trimmed.to_string()
+                };
+                write_json_response(
+                    client,
+                    status,
+                    &json!({"error": {"message": msg}}),
+                    origin,
+                );
+            }
+        }
+        ureq::Error::Transport(transport) => {
+            write_json_response(
+                client,
+                502,
+                &json!({"error": {"message": format!("upstream error ({}): {}", url, transport)}}),
+                origin,
+            );
+        }
+    }
+}
+
 fn proxy_upstream_post(
     client: &mut TcpStream,
     body: &[u8],
     shared: &Arc<RwLock<ApiSharedState>>,
+    upstream_path: &str,
+    anthropic_version: Option<&str>,
+    origin: Option<&str>,
+) {
+    let base_url = format!("http://127.0.0.1:{}", TURBO_BACKEND_PORT);
+    proxy_upstream_post_to(
+        client,
+        body,
+        shared,
+        &base_url,
+        upstream_path,
+        anthropic_version,
+        origin,
+    );
+}
+
+fn proxy_upstream_post_to(
+    client: &mut TcpStream,
+    body: &[u8],
+    shared: &Arc<RwLock<ApiSharedState>>,
+    upstream_base_url: &str,
     upstream_path: &str,
     anthropic_version: Option<&str>,
     origin: Option<&str>,
@@ -609,11 +676,8 @@ fn proxy_upstream_post(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let url = format!("http://127.0.0.1:{}{}", TURBO_BACKEND_PORT, upstream_path);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(120))
-        .build();
+    let url = format!("{}{}", upstream_base_url, upstream_path);
+    let agent = build_upstream_agent();
     let payload = serde_json::to_string(&req_json).unwrap_or_default();
     let mut req = agent.post(&url).set("Content-Type", "application/json");
     if let Some(ver) = anthropic_version {
@@ -622,22 +686,18 @@ fn proxy_upstream_post(
     let resp = match req.send_string(&payload) {
         Ok(r) => r,
         Err(e) => {
-            write_json_response(
-                client,
-                502,
-                &json!({"error": {"message": format!("upstream error: {}", e)}}),
-                origin,
-            );
+            write_upstream_error(client, &url, e, origin);
             return;
         }
     };
 
     if is_stream {
+        let _ = client.set_nodelay(true);
         let hdr = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
             cors_headers_for_origin(origin)
         );
-        if client.write_all(hdr.as_bytes()).is_err() {
+        if client.write_all(hdr.as_bytes()).is_err() || client.flush().is_err() {
             return;
         }
         let mut reader = BufReader::new(resp.into_reader());
@@ -687,10 +747,7 @@ fn handle_ollama_endpoint(
         };
 
     let url = format!("http://127.0.0.1:{}/v1/chat/completions", TURBO_BACKEND_PORT);
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(120))
-        .build();
+    let agent = build_upstream_agent();
     let payload = serde_json::to_string(&openai_req).unwrap_or_default();
     let resp = match agent
         .post(&url)
@@ -699,22 +756,18 @@ fn handle_ollama_endpoint(
     {
         Ok(r) => r,
         Err(e) => {
-            write_json_response(
-                client,
-                502,
-                &json!({"error": format!("upstream error: {}", e)}),
-                origin,
-            );
+            write_upstream_error(client, &url, e, origin);
             return;
         }
     };
 
     if is_stream {
+        let _ = client.set_nodelay(true);
         let hdr = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
             cors_headers_for_origin(origin)
         );
-        if client.write_all(hdr.as_bytes()).is_err() {
+        if client.write_all(hdr.as_bytes()).is_err() || client.flush().is_err() {
             return;
         }
         let mut reader = BufReader::new(resp.into_reader());
@@ -806,11 +859,17 @@ fn status_reason(code: u16) -> &'static str {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         _ => "Error",
     }
 }
@@ -1011,5 +1070,120 @@ mod tests {
         assert!(try_acquire_conn_slot(&counter).is_none());
         guards.pop();
         assert!(try_acquire_conn_slot(&counter).is_some());
+    }
+
+    fn connected_tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    fn drain_http_request(stream: &mut TcpStream) {
+        let mut reader = BufReader::new(stream);
+        let mut content_len = 0usize;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).unwrap();
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        if content_len > 0 {
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+        }
+    }
+
+    #[test]
+    fn proxy_upstream_post_forwards_delayed_sse_and_4xx_error_bodies() {
+        let mock_upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = mock_upstream.local_addr().unwrap().port();
+
+        let upstream_thread = thread::spawn(move || {
+            // 1. First request: simulate 200ms prompt prefill delay then stream SSE chunks
+            let (mut s1, _) = mock_upstream.accept().unwrap();
+            drain_http_request(&mut s1);
+            thread::sleep(Duration::from_millis(200));
+            s1.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            s1.flush().unwrap();
+            s1.write_all(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n")
+                .unwrap();
+            s1.flush().unwrap();
+            s1.write_all(b"data: [DONE]\n\n").unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            // 2. Second request: simulate upstream 400 exceed_context_size_error JSON
+            let (mut s2, _) = mock_upstream.accept().unwrap();
+            drain_http_request(&mut s2);
+            let err_json = r#"{"error":{"code":400,"message":"request (21161 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error"}}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err_json.len(),
+                err_json
+            );
+            s2.write_all(resp.as_bytes()).unwrap();
+            s2.flush().unwrap();
+            drop(s2);
+        });
+
+        let shared = Arc::new(RwLock::new(ApiSharedState {
+            active_model: Some("GLM-4.7-Flash".to_string()),
+            active_backend: "Turbo llama.cpp".to_string(),
+            turbo_ready: true,
+            ..Default::default()
+        }));
+        let base_url = format!("http://127.0.0.1:{}", upstream_port);
+
+        // Case 1: delayed SSE streaming
+        let (mut cli_sse, mut srv_sse) = connected_tcp_pair();
+        let sse_body = br#"{"model":"GLM-4.7-Flash","messages":[{"role":"user","content":"hi"}],"stream":true}"#;
+        proxy_upstream_post_to(
+            &mut srv_sse,
+            sse_body,
+            &shared,
+            &base_url,
+            "/v1/chat/completions",
+            None,
+            None,
+        );
+        drop(srv_sse);
+        let mut sse_out = String::new();
+        cli_sse.read_to_string(&mut sse_out).unwrap();
+        assert!(sse_out.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"));
+        assert!(sse_out.contains("data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}"));
+        assert!(sse_out.contains("data: [DONE]"));
+
+        // Case 2: upstream 400 error JSON forwarded verbatim with 400 status
+        let (mut cli_err, mut srv_err) = connected_tcp_pair();
+        let err_body = br#"{"model":"GLM-4.7-Flash","messages":[{"role":"user","content":"huge prompt"}],"stream":true}"#;
+        proxy_upstream_post_to(
+            &mut srv_err,
+            err_body,
+            &shared,
+            &base_url,
+            "/v1/chat/completions",
+            None,
+            None,
+        );
+        drop(srv_err);
+        let mut err_out = String::new();
+        cli_err.read_to_string(&mut err_out).unwrap();
+        assert!(err_out.starts_with("HTTP/1.1 400 Bad Request\r\n"));
+        assert!(err_out.contains("exceed_context_size_error"));
+        assert!(err_out.contains("exceeds the available context size (16384 tokens)"));
+
+        upstream_thread.join().unwrap();
     }
 }

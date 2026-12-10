@@ -851,6 +851,22 @@ fn load_pure_rust_model(
     }
 }
 
+fn turbo_cache_ram_mib(ram_total_mib: u64) -> &'static str {
+    if ram_total_mib <= 20_480 {
+        "512"
+    } else {
+        "2048"
+    }
+}
+
+fn slot_cache_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MoEForAll")
+        .join("slot-cache")
+}
+
 fn launch_turbo_server(
     model: &ModelEntry,
     plan: &AutoLaunchPlan,
@@ -866,6 +882,9 @@ fn launch_turbo_server(
     let stderr_stdio = std::fs::File::create(&stderr_log)
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
+
+    let cache_ram_mib = turbo_cache_ram_mib(hw.ram_total_mib);
+    let slot_cache = slot_cache_dir();
 
     let mut cmd = Command::new(&exe);
     cmd.arg("-m")
@@ -883,6 +902,8 @@ fn launch_turbo_server(
         .arg(&plan.ctk)
         .arg("-ctv")
         .arg(&plan.ctv)
+        .arg("--cache-ram")
+        .arg(cache_ram_mib)
         .arg("-t")
         .arg(plan.threads.to_string())
         .arg("--host")
@@ -891,6 +912,10 @@ fn launch_turbo_server(
         .arg(LLAMA_SERVER_PORT.to_string())
         .stdout(Stdio::null())
         .stderr(stderr_stdio);
+
+    if std::fs::create_dir_all(&slot_cache).is_ok() {
+        cmd.arg("--slot-save-path").arg(&slot_cache);
+    }
 
     if plan.n_cpu_moe > 0 {
         cmd.arg("--n-cpu-moe").arg(plan.n_cpu_moe.to_string());
@@ -1243,5 +1268,13 @@ mod tests {
         );
         assert!((tps_fast - 100.0).abs() < 1e-6);
         assert_eq!(ctx_min, 5);
+    }
+
+    #[test]
+    fn turbo_cache_ram_caps_16gb_hosts_and_expands_larger_hosts() {
+        assert_eq!(turbo_cache_ram_mib(16_384), "512");
+        assert_eq!(turbo_cache_ram_mib(20_480), "512");
+        assert_eq!(turbo_cache_ram_mib(32_768), "2048");
+        assert!(slot_cache_dir().ends_with("slot-cache"));
     }
 }

@@ -3546,6 +3546,7 @@ impl Qwen4Model {
             generated_ids.push(t_cur);
             if let Some(ref mut dv) = draft_vocab {
                 dv.insert_token(t_cur);
+                dv.record_verified_token(t_cur);
             }
             let mut prev_hidden = last_hidden;
             let mut target_pos = prompt_ids.len();
@@ -3571,7 +3572,7 @@ impl Qwen4Model {
 
                 // 1. Draft d1 at position (target_pos - 1)
                 let t_mtp = profile.as_ref().map(|_| Instant::now());
-                let d1 = match draft_vocab.as_ref() {
+                let d1 = match draft_vocab.as_ref().filter(|dv| !dv.use_full_vocab()) {
                     Some(dv) => mtp.draft_next_pruned_with_cuda(
                         &prev_hidden,
                         t_cur,
@@ -3613,6 +3614,10 @@ impl Qwen4Model {
                     }
                 }
 
+                if let Some(ref mut dv) = draft_vocab {
+                    dv.record_draft_outcome(y0 == d1);
+                }
+
                 if y0 == d1 {
                     mtp_accepted += 1;
                     if let Some(ref mut w) = trace_writer {
@@ -3623,6 +3628,7 @@ impl Qwen4Model {
                     generated_ids.push(d1);
                     if let Some(ref mut dv) = draft_vocab {
                         dv.insert_token(d1);
+                        dv.record_verified_token(d1);
                     }
                     decode_steps += 1;
                     if Some(d1) == eos || generated_ids.len() >= n_predict {
@@ -3632,6 +3638,7 @@ impl Qwen4Model {
                     generated_ids.push(y1);
                     if let Some(ref mut dv) = draft_vocab {
                         dv.insert_token(y1);
+                        dv.record_verified_token(y1);
                     }
                     decode_steps += 1;
                     if Some(y1) == eos || generated_ids.len() >= n_predict {
@@ -3654,6 +3661,7 @@ impl Qwen4Model {
                     generated_ids.push(y0);
                     if let Some(ref mut dv) = draft_vocab {
                         dv.insert_token(y0);
+                        dv.record_verified_token(y0);
                     }
                     decode_steps += 1;
                     t_cur = y0;
@@ -3790,6 +3798,7 @@ impl Qwen4Model {
                     generated_ids.push(tok);
                     if let Some(ref mut dv) = draft_vocab {
                         dv.insert_token(tok);
+                        dv.record_verified_token(tok);
                     }
                     let full_text = self.tokenizer.decode(generated_ids);
                     if full_text.len() > emitted_bytes {
@@ -3829,7 +3838,7 @@ impl Qwen4Model {
                                 break;
                             }
 
-                            let d1 = match draft_vocab.as_ref() {
+                            let d1 = match draft_vocab.as_ref().filter(|dv| !dv.use_full_vocab()) {
                                 Some(dv) => mtp.draft_next_pruned_with_cuda(
                                     &prev_hidden,
                                     t_cur,
@@ -3860,6 +3869,10 @@ impl Qwen4Model {
                                     cuda,
                                     None,
                                 )?;
+
+                            if let Some(ref mut dv) = draft_vocab {
+                                dv.record_draft_outcome(y0 == d1);
+                            }
 
                             if y0 == d1 {
                                 mtp_accepted += 1;

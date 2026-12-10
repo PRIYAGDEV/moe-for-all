@@ -17,13 +17,25 @@ use crate::EngineError;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+const DRAFT_ROLLING_WINDOW: usize = 32;
+
 /// Dynamic draft vocabulary set (`0..base_len` unioned with all token IDs observed
-/// in the current prompt and generated sequence so far).
+/// in the current prompt and generated sequence so far), plus a rolling 32-token
+/// shortlist hit/acceptance tracker for adaptive full-vocab fallback.
 pub struct DraftVocabSet {
     base_len: usize,
     vocab_size: usize,
     indices: Vec<usize>,
     extra_seen: HashSet<usize>,
+    token_misses: [bool; DRAFT_ROLLING_WINDOW],
+    token_head: usize,
+    token_count: usize,
+    token_miss_sum: usize,
+    draft_accepts: [bool; DRAFT_ROLLING_WINDOW],
+    draft_head: usize,
+    draft_count: usize,
+    draft_accept_sum: usize,
+    fallback_full_vocab: bool,
 }
 
 impl DraftVocabSet {
@@ -35,6 +47,15 @@ impl DraftVocabSet {
             vocab_size,
             indices,
             extra_seen: HashSet::new(),
+            token_misses: [false; DRAFT_ROLLING_WINDOW],
+            token_head: 0,
+            token_count: 0,
+            token_miss_sum: 0,
+            draft_accepts: [false; DRAFT_ROLLING_WINDOW],
+            draft_head: 0,
+            draft_count: 0,
+            draft_accept_sum: 0,
+            fallback_full_vocab: false,
         }
     }
 
@@ -42,6 +63,77 @@ impl DraftVocabSet {
         let idx = token_id as usize;
         if idx >= self.base_len && idx < self.vocab_size && self.extra_seen.insert(idx) {
             self.indices.push(idx);
+        }
+    }
+
+    /// Returns `true` if `token_id` is present in the draft shortlist
+    /// (`0..base_len` or previously observed `extra_seen` tokens).
+    pub fn contains(&self, token_id: u32) -> bool {
+        let idx = token_id as usize;
+        idx < self.base_len || self.extra_seen.contains(&idx)
+    }
+
+    /// Record whether a verified target token fell outside the static shortlist
+    /// (`0..base_len`) in the rolling 32-token window.
+    pub fn record_verified_token(&mut self, token_id: u32) {
+        let missed = (token_id as usize) >= self.base_len;
+        if self.token_count == DRAFT_ROLLING_WINDOW {
+            if self.token_misses[self.token_head] {
+                self.token_miss_sum -= 1;
+            }
+        } else {
+            self.token_count += 1;
+        }
+        self.token_misses[self.token_head] = missed;
+        if missed {
+            self.token_miss_sum += 1;
+        }
+        self.token_head = (self.token_head + 1) % DRAFT_ROLLING_WINDOW;
+        self.update_fallback_state();
+    }
+
+    /// Record whether a speculative draft token was accepted by target verification.
+    pub fn record_draft_outcome(&mut self, accepted: bool) {
+        if self.draft_count == DRAFT_ROLLING_WINDOW {
+            if self.draft_accepts[self.draft_head] {
+                self.draft_accept_sum -= 1;
+            }
+        } else {
+            self.draft_count += 1;
+        }
+        self.draft_accepts[self.draft_head] = accepted;
+        if accepted {
+            self.draft_accept_sum += 1;
+        }
+        self.draft_head = (self.draft_head + 1) % DRAFT_ROLLING_WINDOW;
+        self.update_fallback_state();
+    }
+
+    /// Returns `true` when adaptive tracking has fallen back to full-vocab drafting.
+    pub fn use_full_vocab(&self) -> bool {
+        self.fallback_full_vocab
+    }
+
+    /// Number of verified tokens in the current rolling window (up to 32) that
+    /// fell outside the static shortlist `0..base_len`.
+    pub fn rolling_miss_count(&self) -> usize {
+        self.token_miss_sum
+    }
+
+    fn update_fallback_state(&mut self) {
+        if self.token_count < DRAFT_ROLLING_WINDOW {
+            return;
+        }
+        // >20% misses in a 32-token window => >= 7 / 32
+        let high_miss = self.token_miss_sum * 5 > self.token_count;
+        if !self.fallback_full_vocab {
+            let low_accept =
+                self.draft_count >= 8 && (self.draft_accept_sum * 5 < self.draft_count * 2);
+            if high_miss && low_accept {
+                self.fallback_full_vocab = true;
+            }
+        } else if !high_miss {
+            self.fallback_full_vocab = false;
         }
     }
 
@@ -857,6 +949,45 @@ mod tests {
         assert_eq!(streamed.generated_ids, plain.generated_ids);
         assert!(streamed.mtp_drafted > 0, "expected streaming greedy to engage MTP");
         assert_eq!(chunks.concat(), streamed.generated_text);
+    }
+
+    #[test]
+    fn draft_vocab_set_contains_and_adaptive_fallback_window() {
+        let mut dv = DraftVocabSet::new(100, 1000);
+        assert!(dv.contains(0));
+        assert!(dv.contains(99));
+        assert!(!dv.contains(100));
+        assert!(!dv.contains(1500));
+
+        dv.insert_token(250);
+        assert!(dv.contains(250));
+        dv.insert_token(1500);
+        assert!(!dv.contains(1500));
+
+        assert!(!dv.use_full_vocab());
+
+        // 6 misses out of 32 (<= 20%) should NOT trigger fallback even with low accept
+        for i in 0..32u32 {
+            let tok = if i >= 26 { 500 + i } else { i };
+            dv.record_verified_token(tok);
+            dv.record_draft_outcome(false);
+        }
+        assert_eq!(dv.rolling_miss_count(), 6);
+        assert!(!dv.use_full_vocab());
+
+        // Push 1 more miss (evicting hit `0`) so rolling window has 7/32 (>20%) misses + <40% accept -> fallback!
+        dv.record_verified_token(600);
+        dv.record_draft_outcome(false);
+        assert_eq!(dv.rolling_miss_count(), 7);
+        assert!(dv.use_full_vocab());
+
+        // Subsequent 32 in-shortlist tokens recover and re-enable shortlist pruning
+        for i in 0..32u32 {
+            dv.record_verified_token(i);
+            dv.record_draft_outcome(true);
+        }
+        assert_eq!(dv.rolling_miss_count(), 0);
+        assert!(!dv.use_full_vocab());
     }
 
     #[test]

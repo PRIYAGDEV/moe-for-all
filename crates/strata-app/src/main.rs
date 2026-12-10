@@ -555,17 +555,25 @@ impl MoeForAllApp {
 
     fn current_plan(&self) -> Option<AutoLaunchPlan> {
         let model = self.selected_idx.and_then(|i| self.models.get(i))?;
-        let mut plan = AutoLaunchPlan::recommend(model, &self.hw, self.backend_choice);
-        backend::apply_ctx_override(&mut plan, self.effective_ctx_override());
+        let plan = AutoLaunchPlan::recommend_with_ctx(
+            model,
+            &self.hw,
+            self.backend_choice,
+            self.effective_ctx_override(),
+        );
         Some(plan)
     }
 
     fn trigger_load(&mut self, idx: usize) {
         if let Some(model) = self.models.get(idx).cloned() {
             self.selected_idx = Some(idx);
-            let mut plan = AutoLaunchPlan::recommend(&model, &self.hw, self.backend_choice);
             let ctx_override = self.effective_ctx_override();
-            backend::apply_ctx_override(&mut plan, ctx_override);
+            let plan = AutoLaunchPlan::recommend_with_ctx(
+                &model,
+                &self.hw,
+                self.backend_choice,
+                ctx_override,
+            );
             let predictor = PathBuf::from(r"traces\m1-predictor.json");
             let predictor_path = predictor.is_file().then_some(predictor);
             self.is_loading = true;

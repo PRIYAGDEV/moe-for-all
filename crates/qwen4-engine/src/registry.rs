@@ -471,13 +471,30 @@ impl AutoLaunchPlan {
     /// Compute an optimal launch plan from `model` metadata, host `hw`, and
     /// user `choice`, keeping GPU allocations under ~85-90% of `vram_free_mib`.
     pub fn recommend(model: &ModelEntry, hw: &HardwareProfile, choice: BackendChoice) -> Self {
+        Self::recommend_with_ctx(model, hw, choice, None)
+    }
+
+    /// Compute an optimal launch plan with an optional explicit context window
+    /// override (`ctx_override`), scaling KV cache VRAM overhead and `n_cpu_moe`
+    /// accordingly to prevent WDDM shared-memory spill on large contexts.
+    pub fn recommend_with_ctx(
+        model: &ModelEntry,
+        hw: &HardwareProfile,
+        choice: BackendChoice,
+        ctx_override: Option<usize>,
+    ) -> Self {
         let model_mib = model.total_bytes / (1024 * 1024);
         let is_hybrid = is_hybrid_or_small_kv(&model.architecture);
 
-        let ctx_len = if is_hybrid {
-            16384.min(model.context_length.max(16384))
-        } else {
-            8192.min(model.context_length.max(2048))
+        let ctx_len = match ctx_override.filter(|&c| c > 0) {
+            Some(c) => c,
+            None => {
+                if is_hybrid {
+                    16384.min(model.context_length.max(16384))
+                } else {
+                    8192.min(model.context_length.max(2048))
+                }
+            }
         };
 
         // Cap physical-core utilization safely on hybrid Intel CPUs (e.g. 16 threads -> 8).
@@ -538,7 +555,13 @@ impl AutoLaunchPlan {
             override_tensors.push("per_layer_token_embd=CPU".to_string());
         }
 
-        let kv_overhead_mib: u64 = if is_hybrid { 450 } else { 512 };
+        let extra_kv_mib: u64 = if is_hybrid {
+            ((ctx_len.saturating_sub(16384)) * 12 / 1024) as u64
+        } else {
+            ((ctx_len.saturating_sub(8192)) * 32 / 1024) as u64
+        };
+        let base_kv_overhead_mib: u64 = if is_hybrid { 450 } else { 512 };
+        let kv_overhead_mib: u64 = base_kv_overhead_mib + extra_kv_mib;
         let active_layers = model.block_count.saturating_sub(model.mtp_layers).max(1);
 
         let (n_gpu_layers, n_cpu_moe, static_hot_slots, reason) =
@@ -553,11 +576,11 @@ impl AutoLaunchPlan {
                     ),
                 )
             } else if model.expert_count > 0 {
-                let target_vram = (hw.vram_free_mib * 88) / 100;
+                let target_vram = ((hw.vram_free_mib * 88) / 100).saturating_sub(extra_kv_mib);
                 let gpu_moe_layers = if model.architecture == "qwen4exp" || model.has_ple {
                     ((target_vram.saturating_sub(2500)) / 315) as usize
                 } else {
-                    let dense_plus_kv_mib = (model_mib * 14 / 100) + kv_overhead_mib;
+                    let dense_plus_kv_mib = (model_mib * 14 / 100) + base_kv_overhead_mib;
                     let moe_total_mib = ((model_mib * 86 / 100) as f64).max(1.0);
                     let moe_per_layer_mib = moe_total_mib / (active_layers as f64);
                     let rem_vram = target_vram.saturating_sub(dense_plus_kv_mib);
@@ -768,6 +791,69 @@ mod tests {
         assert_eq!(plan_l.ctx_len, 8192);
         assert!(plan_l.override_tensors.is_empty());
         assert!(!plan_l.use_mtp);
+    }
+
+    #[test]
+    fn recommend_increases_n_cpu_moe_for_larger_ctx_override() {
+        let hw = HardwareProfile {
+            gpu_name: Some("NVIDIA GeForce RTX 3050 6GB".to_string()),
+            vram_total_mib: 6144,
+            vram_free_mib: 5143,
+            ram_total_mib: 16384,
+            ram_avail_mib: 12000,
+            cpu_threads: 16,
+            llama_server_path: Some(PathBuf::from(r"C:\tools\llama-b13070\llama-server.exe")),
+        };
+
+        let qwen4 = ModelEntry {
+            path: PathBuf::from("qwen4-00001-of-00002.gguf"),
+            name: "Qwen4-35B-A3B".to_string(),
+            architecture: "qwen4exp".to_string(),
+            block_count: 41,
+            mtp_layers: 1,
+            expert_count: 256,
+            context_length: 262144,
+            has_ple: true,
+            has_mtp: true,
+            total_bytes: 28_700 * 1024 * 1024,
+            shard_count: 2,
+        };
+        let plan_16k =
+            AutoLaunchPlan::recommend_with_ctx(&qwen4, &hw, BackendChoice::Auto, Some(16384));
+        let plan_48k =
+            AutoLaunchPlan::recommend_with_ctx(&qwen4, &hw, BackendChoice::Auto, Some(49152));
+        assert_eq!(plan_16k.ctx_len, 16384);
+        assert_eq!(plan_48k.ctx_len, 49152);
+        assert!(
+            plan_48k.n_cpu_moe > plan_16k.n_cpu_moe,
+            "expected n_cpu_moe to increase from {} to >{} at 49152 ctx",
+            plan_16k.n_cpu_moe,
+            plan_48k.n_cpu_moe
+        );
+
+        let deepseek = ModelEntry {
+            path: PathBuf::from("deepseek-moe.gguf"),
+            name: "DeepSeek-MoE".to_string(),
+            architecture: "deepseek2".to_string(),
+            block_count: 32,
+            mtp_layers: 0,
+            expert_count: 64,
+            context_length: 131072,
+            has_ple: false,
+            has_mtp: false,
+            total_bytes: 16_000 * 1024 * 1024,
+            shard_count: 1,
+        };
+        let ds_16k =
+            AutoLaunchPlan::recommend_with_ctx(&deepseek, &hw, BackendChoice::Auto, Some(16384));
+        let ds_48k =
+            AutoLaunchPlan::recommend_with_ctx(&deepseek, &hw, BackendChoice::Auto, Some(49152));
+        assert!(
+            ds_48k.n_cpu_moe > ds_16k.n_cpu_moe,
+            "expected deepseek2 n_cpu_moe to increase at 49152 ctx ({} -> {})",
+            ds_16k.n_cpu_moe,
+            ds_48k.n_cpu_moe
+        );
     }
 
     #[test]

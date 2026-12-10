@@ -994,6 +994,20 @@ fn download_resumable_file(
             Ok(Some(status)) => {
                 if status.success() {
                     let final_sz = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+                    let secs = t_start.elapsed().as_secs_f64();
+                    let delta = final_sz.saturating_sub(initial_cur);
+                    let speed_mbps = if secs > 0.2 {
+                        (delta as f64 / (1024.0 * 1024.0)) / secs
+                    } else {
+                        0.0
+                    };
+                    let _ = tx.send(HubEvent::DownloadProgress {
+                        label: label.to_string(),
+                        downloaded_bytes: prior_bytes + final_sz,
+                        total_bytes,
+                        speed_mbps,
+                    });
+                    ctx.request_repaint();
                     return Ok(final_sz);
                 }
                 let mut err_msg = String::new();
@@ -1003,7 +1017,7 @@ fn download_resumable_file(
                 }
                 return Err(format!("curl exited {}: {}", status, err_msg.trim()));
             }
-            Ok(None) => thread::sleep(Duration::from_millis(250)),
+            Ok(None) => thread::sleep(Duration::from_millis(150)),
             Err(e) => return Err(format!("curl wait error: {}", e)),
         }
     }
@@ -1054,7 +1068,7 @@ fn download_hf_group(
     Ok(target_dir)
 }
 
-type ReleaseAsset = (String, String, Option<String>);
+pub type ReleaseAsset = (String, String, Option<String>, u64);
 
 /// Select Windows x64 `llama.cpp` release assets from GitHub `/releases?per_page=10` JSON.
 ///
@@ -1095,7 +1109,8 @@ pub fn select_llama_release_assets(
                         .and_then(|v| v.as_str())
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty());
-                    return Some((name.to_string(), url, digest));
+                    let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                    return Some((name.to_string(), url, digest, size));
                 }
             }
             None
@@ -1205,28 +1220,6 @@ pub fn verify_file_sha256(path: &Path, expected_digest: &str) -> Result<(), Stri
     Ok(())
 }
 
-fn lookup_selected_asset_sizes(releases_json: &str, selected: &[ReleaseAsset]) -> u64 {
-    let Ok(Value::Array(releases)) = serde_json::from_str::<Value>(releases_json) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for (name, url, _) in selected {
-        'outer: for rel in &releases {
-            if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
-                for a in assets {
-                    let a_name = a.get("name").and_then(|v| v.as_str());
-                    let a_url = a.get("browser_download_url").and_then(|v| v.as_str());
-                    if a_name == Some(name.as_str()) && a_url == Some(url.as_str()) {
-                        total += a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                        break 'outer;
-                    }
-                }
-            }
-        }
-    }
-    total
-}
-
 /// Select Windows x64 `PrismML-Eng/llama.cpp` release assets (`PTQ1_0` / `PQ2_0`).
 pub fn select_prism_release_assets(
     releases_json: &str,
@@ -1252,24 +1245,36 @@ fn fetch_llama_runtime_from_releases(
 
     emit_status(&format!("Querying recent {} releases...", status_label));
     let raw = run_curl_stdout(&["-H", "User-Agent: MoE-For-All"], releases_url, None)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Runtime fetch cancelled.".to_string());
+    }
     let releases_json = std::str::from_utf8(&raw)
         .map_err(|e| format!("GitHub releases response was not valid UTF-8: {}", e))?;
     let selected = selector(releases_json, prefer_cuda)?;
 
     std::fs::create_dir_all(install_dir)
         .map_err(|e| format!("failed to create {}: {}", install_dir.display(), e))?;
-    let total_bytes = lookup_selected_asset_sizes(releases_json, &selected);
+    let total_bytes: u64 = selected.iter().map(|(_, _, _, sz)| *sz).sum();
+    let asset_count = selected.len();
     let mut prior = 0u64;
 
-    for (name, url, digest) in selected {
+    for (idx, (name, url, digest, _size)) in selected.into_iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Runtime fetch cancelled.".to_string());
+        }
         validate_single_filename(&name)?;
         validate_download_url(&url)?;
-        emit_status(&format!("Downloading {}...", name));
+        let lbl = if asset_count > 1 {
+            format!("{} [{}/{}]", name, idx + 1, asset_count)
+        } else {
+            name.clone()
+        };
+        emit_status(&format!("Downloading {}...", lbl));
         let zip_path = install_dir.join(&name);
         let got = download_resumable_file(
             &url,
             &zip_path,
-            &name,
+            &lbl,
             prior,
             total_bytes,
             None,
@@ -1278,6 +1283,10 @@ fn fetch_llama_runtime_from_releases(
             ctx,
         )?;
         prior += got;
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Runtime fetch cancelled.".to_string());
+        }
 
         if let Some(expected_digest) = digest.as_deref() {
             emit_status(&format!("Verifying SHA-256 of {}...", name));
@@ -1289,6 +1298,10 @@ fn fetch_llama_runtime_from_releases(
 
         emit_status(&format!("Validating {}...", name));
         validate_zip_file(&zip_path)?;
+
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Runtime fetch cancelled.".to_string());
+        }
 
         emit_status(&format!("Extracting {}...", name));
         let ps_cmd = format!(
@@ -1564,22 +1577,26 @@ mod tests {
                     {
                         "name": "cudart-llama-bin-win-cuda-13.5-arm64.zip",
                         "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13070/cudart-llama-bin-win-cuda-13.5-arm64.zip",
-                        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "size": 100
                     },
                     {
                         "name": "cudart-llama-bin-win-cuda-12.4-x64.zip",
                         "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13070/cudart-llama-bin-win-cuda-12.4-x64.zip",
-                        "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                        "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "size": 52428800
                     },
                     {
                         "name": "llama-b13070-bin-win-cpu-x64.zip",
                         "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13070/llama-b13070-bin-win-cpu-x64.zip",
-                        "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+                        "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                        "size": 31457280
                     },
                     {
                         "name": "llama-b13070-bin-win-cuda-12.4-x64.zip",
                         "browser_download_url": "https://github.com/ggml-org/llama.cpp/releases/download/b13070/llama-b13070-bin-win-cuda-12.4-x64.zip",
-                        "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+                        "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                        "size": 125829120
                     }
                 ]
             }
@@ -1593,11 +1610,13 @@ mod tests {
                     "llama-b13070-bin-win-cuda-12.4-x64.zip".to_string(),
                     "https://github.com/ggml-org/llama.cpp/releases/download/b13070/llama-b13070-bin-win-cuda-12.4-x64.zip".to_string(),
                     Some("sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_string()),
+                    125_829_120,
                 ),
                 (
                     "cudart-llama-bin-win-cuda-12.4-x64.zip".to_string(),
                     "https://github.com/ggml-org/llama.cpp/releases/download/b13070/cudart-llama-bin-win-cuda-12.4-x64.zip".to_string(),
                     Some("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
+                    52_428_800,
                 ),
             ]
         );
@@ -1609,6 +1628,7 @@ mod tests {
                 "llama-b13070-bin-win-cpu-x64.zip".to_string(),
                 "https://github.com/ggml-org/llama.cpp/releases/download/b13070/llama-b13070-bin-win-cpu-x64.zip".to_string(),
                 Some("sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".to_string()),
+                31_457_280,
             )]
         );
     }
@@ -1643,27 +1663,32 @@ mod tests {
                     {
                         "name": "cudart-llama-bin-win-cuda-12.4-x64.zip",
                         "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/cudart-llama-bin-win-cuda-12.4-x64.zip",
-                        "digest": "sha256:8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4de0000000001"
+                        "digest": "sha256:8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4de0000000001",
+                        "size": 195000000
                     },
                     {
                         "name": "cudart-llama-bin-win-cuda-13.3-x64.zip",
                         "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/cudart-llama-bin-win-cuda-13.3-x64.zip",
-                        "digest": "sha256:1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b0000000002"
+                        "digest": "sha256:1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b0000000002",
+                        "size": 210000000
                     },
                     {
                         "name": "llama-prism-b12335-2a9effa-bin-win-cpu-x64.zip",
                         "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/llama-prism-b12335-2a9effa-bin-win-cpu-x64.zip",
-                        "digest": "sha256:8898044e71548bb74e2168351461e55335127dcba45b92f235a4030000000003"
+                        "digest": "sha256:8898044e71548bb74e2168351461e55335127dcba45b92f235a4030000000003",
+                        "size": 45000000
                     },
                     {
                         "name": "llama-prism-b12335-2a9effa-bin-win-cuda-12.4-x64.zip",
                         "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/llama-prism-b12335-2a9effa-bin-win-cuda-12.4-x64.zip",
-                        "digest": "sha256:c1ee4f4cbb47e1a55566318da066047bd0a89083587bdb825be3d40000000004"
+                        "digest": "sha256:c1ee4f4cbb47e1a55566318da066047bd0a89083587bdb825be3d40000000004",
+                        "size": 145000000
                     },
                     {
                         "name": "llama-prism-b12335-2a9effa-bin-win-cuda-13.3-x64.zip",
                         "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/llama-prism-b12335-2a9effa-bin-win-cuda-13.3-x64.zip",
-                        "digest": "sha256:26f8f2af914f3d5689c09f3f8fd10b7f758a83a511448e1310edd50000000005"
+                        "digest": "sha256:26f8f2af914f3d5689c09f3f8fd10b7f758a83a511448e1310edd50000000005",
+                        "size": 150000000
                     }
                 ]
             }
@@ -1675,7 +1700,9 @@ mod tests {
             cuda_assets[0].0,
             "llama-prism-b12335-2a9effa-bin-win-cuda-12.4-x64.zip"
         );
+        assert_eq!(cuda_assets[0].3, 145_000_000);
         assert_eq!(cuda_assets[1].0, "cudart-llama-bin-win-cuda-12.4-x64.zip");
+        assert_eq!(cuda_assets[1].3, 195_000_000);
 
         let cpu_assets = select_prism_release_assets(prism_releases_json, false).unwrap();
         assert_eq!(cpu_assets.len(), 1);
@@ -1683,6 +1710,7 @@ mod tests {
             cpu_assets[0].0,
             "llama-prism-b12335-2a9effa-bin-win-cpu-x64.zip"
         );
+        assert_eq!(cpu_assets[0].3, 45_000_000);
         assert!(prism_runtime_install_dir().ends_with("runtimes-prism"));
     }
 }

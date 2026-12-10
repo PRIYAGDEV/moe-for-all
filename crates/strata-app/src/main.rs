@@ -235,6 +235,7 @@ struct MoeForAllApp {
     download_total: u64,
     download_speed_mbps: f64,
     runtime_fetching: bool,
+    runtime_fetch_is_prism: bool,
     runtime_status: String,
 
     messages: Vec<ChatMessage>,
@@ -319,6 +320,7 @@ impl MoeForAllApp {
             download_total: 0,
             download_speed_mbps: 0.0,
             runtime_fetching: false,
+            runtime_fetch_is_prism: false,
             runtime_status: String::new(),
             messages: Vec::new(),
             composer: String::new(),
@@ -536,18 +538,106 @@ impl MoeForAllApp {
                 }
                 HubEvent::RuntimeFetchFinished(res) => {
                     self.runtime_fetching = false;
+                    self.runtime_fetch_is_prism = false;
                     match res {
                         Ok(p) => {
                             self.hw = HardwareProfile::detect();
                             self.runtime_status = format!("Installed runtime at {}", p.display());
                         }
                         Err(e) => {
-                            self.runtime_status = format!("Runtime fetch error: {}", e);
+                            self.runtime_status = if e.to_ascii_lowercase().contains("cancelled") {
+                                e
+                            } else {
+                                format!("Runtime fetch error: {}", e)
+                            };
                         }
                     }
                 }
             }
         }
+    }
+
+    fn begin_runtime_fetch(&mut self, ctx: &egui::Context, is_prism: bool) {
+        self.runtime_fetching = true;
+        self.runtime_fetch_is_prism = is_prism;
+        self.download_bytes = 0;
+        self.download_total = 0;
+        self.download_speed_mbps = 0.0;
+        self.download_label.clear();
+        if is_prism {
+            self.runtime_status = "Starting PrismML llama.cpp runtime download...".to_string();
+            self.hub_worker
+                .start_prism_runtime_fetch(ctx.clone(), self.hw.gpu_name.is_some());
+        } else {
+            self.runtime_status = "Starting llama.cpp runtime download...".to_string();
+            self.hub_worker
+                .start_runtime_fetch(ctx.clone(), self.hw.gpu_name.is_some());
+        }
+    }
+
+    fn render_runtime_progress_ui(
+        ui: &mut egui::Ui,
+        download_label: &str,
+        runtime_status: &str,
+        downloaded_bytes: u64,
+        total_bytes: u64,
+        speed_mbps: f64,
+    ) -> bool {
+        let mut cancel_clicked = false;
+        ui.add_space(4.0);
+        egui::Frame::new()
+            .fill(BG_CANVAS)
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(egui::Margin::same(6))
+            .stroke(Stroke::new(1.0_f32, ACCENT.linear_multiply(0.7)))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let header = if !download_label.is_empty() {
+                    download_label
+                } else if !runtime_status.is_empty() {
+                    runtime_status
+                } else {
+                    "Preparing runtime fetch..."
+                };
+                ui.label(
+                    RichText::new(header)
+                        .size(10.5)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                let (frac, bar_text) = format_runtime_progress_bar(
+                    downloaded_bytes,
+                    total_bytes,
+                    speed_mbps,
+                    runtime_status,
+                );
+                ui.add(egui::ProgressBar::new(frac).fill(ACCENT).text(bar_text));
+                if !runtime_status.is_empty()
+                    && (runtime_status.starts_with("Verifying")
+                        || runtime_status.starts_with("Validating")
+                        || runtime_status.starts_with("Extracting")
+                        || runtime_status.starts_with("Cancelling"))
+                {
+                    ui.label(RichText::new(runtime_status).size(10.0).color(TEXT_MUTED));
+                }
+                ui.add_space(4.0);
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Cancel")
+                                .size(11.0)
+                                .color(Color32::WHITE),
+                        )
+                        .fill(DANGER)
+                        .corner_radius(CornerRadius::same(6)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    cancel_clicked = true;
+                }
+            });
+        cancel_clicked
     }
 
     fn effective_ctx_override(&self) -> Option<usize> {
@@ -759,6 +849,7 @@ impl MoeForAllApp {
                 let mut load_clicked: Option<usize> = None;
                 let mut unload_clicked = false;
                 let mut fetch_prism_clicked = false;
+                let mut cancel_runtime_clicked = false;
                 for (idx, m) in self.models.iter().enumerate() {
                     let selected = self.selected_idx == Some(idx);
                     let is_loaded_card = self.active_model.is_some()
@@ -886,18 +977,29 @@ impl MoeForAllApp {
                                 {
                                     fetch_prism_clicked = true;
                                 }
+                                if self.runtime_fetching
+                                    && self.runtime_fetch_is_prism
+                                    && Self::render_runtime_progress_ui(
+                                        ui,
+                                        &self.download_label,
+                                        &self.runtime_status,
+                                        self.download_bytes,
+                                        self.download_total,
+                                        self.download_speed_mbps,
+                                    )
+                                {
+                                    cancel_runtime_clicked = true;
+                                }
                             }
                         });
                     ui.add_space(6.0);
                 }
+                if cancel_runtime_clicked {
+                    self.hub_worker.cancel();
+                    self.runtime_status = "Cancelling runtime download...".to_string();
+                }
                 if fetch_prism_clicked {
-                    self.runtime_fetching = true;
-                    self.runtime_status =
-                        "Starting PrismML llama.cpp runtime download...".to_string();
-                    self.hub_worker.start_prism_runtime_fetch(
-                        ui.ctx().clone(),
-                        self.hw.gpu_name.is_some(),
-                    );
+                    self.begin_runtime_fetch(ui.ctx(), true);
                 }
                 if unload_clicked {
                     self.trigger_unload();
@@ -1209,7 +1311,7 @@ impl MoeForAllApp {
                                             );
                                             if ui
                                                 .add_enabled(
-                                                    !self.download_active,
+                                                    !self.download_active && !self.runtime_fetching,
                                                     egui::Button::new("Download").fill(ACCENT),
                                                 )
                                                 .clicked()
@@ -1562,10 +1664,21 @@ impl MoeForAllApp {
                     )
                     .clicked()
                 {
-                    self.runtime_fetching = true;
-                    self.runtime_status = "Starting llama.cpp runtime download...".to_string();
-                    self.hub_worker
-                        .start_runtime_fetch(ctx.clone(), self.hw.gpu_name.is_some());
+                    self.begin_runtime_fetch(ctx, false);
+                }
+                if self.runtime_fetching
+                    && !self.runtime_fetch_is_prism
+                    && Self::render_runtime_progress_ui(
+                        ui,
+                        &self.download_label,
+                        &self.runtime_status,
+                        self.download_bytes,
+                        self.download_total,
+                        self.download_speed_mbps,
+                    )
+                {
+                    self.hub_worker.cancel();
+                    self.runtime_status = "Cancelling runtime download...".to_string();
                 }
 
                 ui.add_space(6.0);
@@ -1614,14 +1727,24 @@ impl MoeForAllApp {
                     )
                     .clicked()
                 {
-                    self.runtime_fetching = true;
-                    self.runtime_status =
-                        "Starting PrismML llama.cpp runtime download...".to_string();
-                    self.hub_worker
-                        .start_prism_runtime_fetch(ctx.clone(), self.hw.gpu_name.is_some());
+                    self.begin_runtime_fetch(ctx, true);
+                }
+                if self.runtime_fetching
+                    && self.runtime_fetch_is_prism
+                    && Self::render_runtime_progress_ui(
+                        ui,
+                        &self.download_label,
+                        &self.runtime_status,
+                        self.download_bytes,
+                        self.download_total,
+                        self.download_speed_mbps,
+                    )
+                {
+                    self.hub_worker.cancel();
+                    self.runtime_status = "Cancelling runtime download...".to_string();
                 }
 
-                if !self.runtime_status.is_empty() {
+                if !self.runtime_fetching && !self.runtime_status.is_empty() {
                     ui.label(RichText::new(&self.runtime_status).size(11.0).color(TEXT_MUTED));
                 }
             });
@@ -2890,6 +3013,51 @@ fn encode_ico_32bpp(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     ico
 }
 
+fn format_runtime_progress_bar(
+    downloaded_bytes: u64,
+    total_bytes: u64,
+    speed_mbps: f64,
+    runtime_status: &str,
+) -> (f32, String) {
+    let is_extracting_or_verifying = (total_bytes > 0 && downloaded_bytes >= total_bytes)
+        || runtime_status.starts_with("Verifying")
+        || runtime_status.starts_with("Validating")
+        || runtime_status.starts_with("Extracting");
+
+    if total_bytes > 0 && downloaded_bytes >= total_bytes {
+        return (1.0, "Extracting & verifying...".to_string());
+    }
+    if is_extracting_or_verifying && total_bytes > 0 {
+        let frac = (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
+        return (frac, "Extracting & verifying...".to_string());
+    }
+    if total_bytes > 0 {
+        let frac = (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
+        let got_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+        let tot_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        return (
+            frac,
+            format!(
+                "{:.1} / {:.1} MB ({:.0}%) • {:.1} MB/s",
+                got_mb,
+                tot_mb,
+                frac * 100.0,
+                speed_mbps
+            ),
+        );
+    }
+    if downloaded_bytes > 0 {
+        let got_mb = downloaded_bytes as f64 / (1024.0 * 1024.0);
+        return (0.0, format!("{:.1} MB • {:.1} MB/s", got_mb, speed_mbps));
+    }
+    let msg = if runtime_status.is_empty() {
+        "Querying release..."
+    } else {
+        runtime_status
+    };
+    (0.0, msg.to_string())
+}
+
 fn main() -> eframe::Result<()> {
     let icon = std::sync::Arc::new(build_app_icon_data());
     let options = eframe::NativeOptions {
@@ -3045,5 +3213,41 @@ mod tests {
                 Some("win_consolas")
             );
         }
+    }
+
+    #[test]
+    fn runtime_progress_bar_formats_mb_speed_and_extracting_states() {
+        let mb = 1024 * 1024;
+        let (frac, text) = format_runtime_progress_bar(
+            50 * mb,
+            200 * mb,
+            12.4,
+            "Downloading llama-prism.zip...",
+        );
+        assert!((frac - 0.25).abs() < 1e-6);
+        assert_eq!(text, "50.0 / 200.0 MB (25%) • 12.4 MB/s");
+
+        let (frac_done, text_done) = format_runtime_progress_bar(
+            200 * mb,
+            200 * mb,
+            12.4,
+            "Downloading llama-prism.zip...",
+        );
+        assert_eq!(frac_done, 1.0);
+        assert_eq!(text_done, "Extracting & verifying...");
+
+        let (frac_ext, text_ext) = format_runtime_progress_bar(
+            100 * mb,
+            200 * mb,
+            0.0,
+            "Extracting llama-prism.zip...",
+        );
+        assert!((frac_ext - 0.5).abs() < 1e-6);
+        assert_eq!(text_ext, "Extracting & verifying...");
+
+        let (frac_init, text_init) =
+            format_runtime_progress_bar(0, 0, 0.0, "Querying recent releases...");
+        assert_eq!(frac_init, 0.0);
+        assert_eq!(text_init, "Querying recent releases...");
     }
 }

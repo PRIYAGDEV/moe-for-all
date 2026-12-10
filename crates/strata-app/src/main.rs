@@ -11,8 +11,9 @@ use api_server::{ApiServerHandle, ApiSharedState};
 use backend::{AppCommand, AppEvent, BackendHandle, ChatMessage, ReasoningMode};
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke};
 use hub::{
-    curated_catalog, evaluate_fit, format_compact_count, runtime_install_dir, CatalogModel,
-    FitLevel, HfModelCard, HfQuantOption, HfSort, HubEvent, HubWorker,
+    curated_catalog, evaluate_fit, format_compact_count, prism_runtime_install_dir,
+    runtime_install_dir, CatalogModel, FitLevel, HfModelCard, HfQuantOption, HfSort, HubEvent,
+    HubWorker,
 };
 use qwen4_engine::registry::{
     AutoLaunchPlan, BackendChoice, HardwareProfile, ModelEntry, ReasoningCapability,
@@ -757,6 +758,7 @@ impl MoeForAllApp {
                 }
                 let mut load_clicked: Option<usize> = None;
                 let mut unload_clicked = false;
+                let mut fetch_prism_clicked = false;
                 for (idx, m) in self.models.iter().enumerate() {
                     let selected = self.selected_idx == Some(idx);
                     let is_loaded_card = self.active_model.is_some()
@@ -805,6 +807,20 @@ impl MoeForAllApp {
                                         );
                                     });
                                 Self::render_fit_badge(ui, m.total_bytes, m.expert_count > 0, &self.hw);
+                                if m.is_prism_ternary {
+                                    egui::Frame::new()
+                                        .fill(AMBER.linear_multiply(0.18))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .stroke(Stroke::new(1.0_f32, AMBER.linear_multiply(0.55)))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                RichText::new("PTQ1_0 / PQ2_0")
+                                                    .size(10.5)
+                                                    .color(AMBER),
+                                            );
+                                        });
+                                }
                                 let gb = m.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                                 ui.label(
                                     RichText::new(format!(
@@ -852,8 +868,36 @@ impl MoeForAllApp {
                                     load_clicked = Some(idx);
                                 }
                             }
+                            if m.is_prism_ternary && self.hw.prism_llama_server_path.is_none() {
+                                ui.add_space(4.0);
+                                if ui
+                                    .add_enabled(
+                                        !self.runtime_fetching && !self.download_active,
+                                        egui::Button::new(
+                                            RichText::new("Fetch PrismML Runtime (PTQ1_0)")
+                                                .size(11.0)
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT)
+                                        .corner_radius(CornerRadius::same(6)),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    fetch_prism_clicked = true;
+                                }
+                            }
                         });
                     ui.add_space(6.0);
+                }
+                if fetch_prism_clicked {
+                    self.runtime_fetching = true;
+                    self.runtime_status =
+                        "Starting PrismML llama.cpp runtime download...".to_string();
+                    self.hub_worker.start_prism_runtime_fetch(
+                        ui.ctx().clone(),
+                        self.hw.gpu_name.is_some(),
+                    );
                 }
                 if unload_clicked {
                     self.trigger_unload();
@@ -1523,6 +1567,60 @@ impl MoeForAllApp {
                     self.hub_worker
                         .start_runtime_fetch(ctx.clone(), self.hw.gpu_name.is_some());
                 }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("PrismML Runtime (PTQ1_0 / PQ2_0)")
+                            .strong()
+                            .size(12.0),
+                    );
+                    match &self.hw.prism_llama_server_path {
+                        Some(_) => {
+                            ui.label(RichText::new("Ready").strong().size(11.5).color(SUCCESS));
+                        }
+                        None => {
+                            ui.label(
+                                RichText::new("Not installed")
+                                    .strong()
+                                    .size(11.5)
+                                    .color(AMBER),
+                            );
+                        }
+                    }
+                });
+                if let Some(p) = &self.hw.prism_llama_server_path {
+                    ui.label(
+                        RichText::new(p.display().to_string())
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!(
+                            "Runtime dir: {}",
+                            prism_runtime_install_dir().display()
+                        ))
+                        .size(10.5)
+                        .color(TEXT_MUTED),
+                    );
+                }
+                if ui
+                    .add_enabled(
+                        !self.runtime_fetching && !self.download_active,
+                        egui::Button::new("Auto-Fetch PrismML Runtime").fill(ACCENT),
+                    )
+                    .clicked()
+                {
+                    self.runtime_fetching = true;
+                    self.runtime_status =
+                        "Starting PrismML llama.cpp runtime download...".to_string();
+                    self.hub_worker
+                        .start_prism_runtime_fetch(ctx.clone(), self.hw.gpu_name.is_some());
+                }
+
                 if !self.runtime_status.is_empty() {
                     ui.label(RichText::new(&self.runtime_status).size(11.0).color(TEXT_MUTED));
                 }

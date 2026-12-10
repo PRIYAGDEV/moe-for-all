@@ -577,12 +577,17 @@ fn run_worker(
                                 loaded = LoadedBackend::TurboServer {
                                     model_name: model.name.clone(),
                                 };
+                                let backend_label = if model.is_prism_ternary {
+                                    "PrismML llama.cpp".to_string()
+                                } else {
+                                    "Turbo llama.cpp".to_string()
+                                };
                                 emit(
                                     &event_tx,
                                     &ctx,
                                     AppEvent::ModelLoaded {
                                         model_name: model.name,
-                                        backend_label: "Turbo llama.cpp".to_string(),
+                                        backend_label,
                                         vram_note: plan.reason,
                                         reasoning_cap,
                                     },
@@ -874,9 +879,16 @@ fn launch_turbo_server(
     cancel_flag: &AtomicBool,
 ) -> Result<(), String> {
     let hw = HardwareProfile::detect();
-    let exe = hw.llama_server_path.ok_or_else(|| {
-        "llama-server.exe not found in C:\\tools\\llama-b13070\\, current dir, or PATH".to_string()
-    })?;
+    let exe = if model.is_prism_ternary {
+        hw.prism_llama_server_path.ok_or_else(|| {
+            "PrismML runtime (PTQ1_0 / PQ2_0) not installed. Click 'Fetch PrismML Runtime (PTQ1_0)' in API & Settings or Model Library.".to_string()
+        })?
+    } else {
+        hw.llama_server_path.ok_or_else(|| {
+            "llama-server.exe not found in C:\\tools\\llama-b13070\\, current dir, or PATH"
+                .to_string()
+        })?
+    };
 
     let stderr_log = std::env::temp_dir().join("moe-for-all-llama-server.log");
     let stderr_stdio = std::fs::File::create(&stderr_log)

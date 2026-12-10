@@ -18,6 +18,8 @@ pub struct HardwareProfile {
     pub ram_avail_mib: u64,
     pub cpu_threads: usize,
     pub llama_server_path: Option<PathBuf>,
+    #[serde(default)]
+    pub prism_llama_server_path: Option<PathBuf>,
 }
 
 impl HardwareProfile {
@@ -30,6 +32,7 @@ impl HardwareProfile {
             .map(|n| n.get())
             .unwrap_or(4);
         let llama_server_path = find_llama_server();
+        let prism_llama_server_path = find_prism_llama_server();
         Self {
             gpu_name,
             vram_total_mib,
@@ -38,6 +41,7 @@ impl HardwareProfile {
             ram_avail_mib,
             cpu_threads,
             llama_server_path,
+            prism_llama_server_path,
         }
     }
 }
@@ -140,22 +144,37 @@ fn query_system_memory_mib() -> (u64, u64) {
     (total_kb / 1024, avail_kb / 1024)
 }
 
+fn find_llama_server_in_dir(rt_dir: &Path) -> Option<PathBuf> {
+    let direct = rt_dir.join("llama-server.exe");
+    if direct.is_file() {
+        return Some(direct);
+    }
+    if let Ok(entries) = std::fs::read_dir(rt_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path().join("llama-server.exe");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn find_prism_llama_server() -> Option<PathBuf> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")?;
+    let rt_dir = PathBuf::from(local_app_data)
+        .join("MoEForAll")
+        .join("runtimes-prism");
+    find_llama_server_in_dir(&rt_dir)
+}
+
 fn find_llama_server() -> Option<PathBuf> {
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
         let rt_dir = PathBuf::from(local_app_data)
             .join("MoEForAll")
             .join("runtimes");
-        let direct = rt_dir.join("llama-server.exe");
-        if direct.is_file() {
-            return Some(direct);
-        }
-        if let Ok(entries) = std::fs::read_dir(&rt_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path().join("llama-server.exe");
-                if p.is_file() {
-                    return Some(p);
-                }
-            }
+        if let Some(found) = find_llama_server_in_dir(&rt_dir) {
+            return Some(found);
         }
     }
     let candidates = [
@@ -207,6 +226,8 @@ pub struct ModelEntry {
     pub context_length: usize,
     pub has_ple: bool,
     pub has_mtp: bool,
+    #[serde(default)]
+    pub is_prism_ternary: bool,
     pub total_bytes: u64,
     pub shard_count: usize,
 }
@@ -270,7 +291,13 @@ impl ModelEntry {
         } else {
             String::from("__none__")
         };
+        let file_name_lower = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
         let has_mtp = nextn > 0
+            || file_name_lower.contains("-mtp")
             || gguf
                 .tensors
                 .iter()
@@ -282,6 +309,12 @@ impl ModelEntry {
         } else {
             0
         };
+        let is_prism_ternary = file_name_lower.contains("ptq1_0")
+            || file_name_lower.contains("pq2_0")
+            || gguf
+                .tensors
+                .iter()
+                .any(|t| matches!(t.ggml_type, 34..=45));
 
         Self {
             path: path.to_path_buf(),
@@ -293,6 +326,7 @@ impl ModelEntry {
             context_length,
             has_ple,
             has_mtp,
+            is_prism_ternary,
             total_bytes,
             shard_count: shard_count.max(1),
         }
@@ -491,6 +525,8 @@ impl AutoLaunchPlan {
             None => {
                 if is_hybrid {
                     16384.min(model.context_length.max(16384))
+                } else if model.is_prism_ternary {
+                    16384.min(model.context_length.max(2048))
                 } else {
                     8192.min(model.context_length.max(2048))
                 }
@@ -504,41 +540,46 @@ impl AutoLaunchPlan {
             hw.cpu_threads.max(1)
         };
 
-        let effective_backend = match choice {
-            BackendChoice::Auto => {
-                if hw.vram_total_mib == 0 {
-                    if is_pure_rust_supported(&model.architecture) {
-                        BackendChoice::PureRustCpu
+        let effective_backend = if model.is_prism_ternary {
+            BackendChoice::TurboLlamaCpp
+        } else {
+            match choice {
+                BackendChoice::Auto => {
+                    if hw.vram_total_mib == 0 {
+                        if is_pure_rust_supported(&model.architecture) {
+                            BackendChoice::PureRustCpu
+                        } else if hw.llama_server_path.is_some() {
+                            BackendChoice::TurboLlamaCpp
+                        } else {
+                            BackendChoice::PureRustCpu
+                        }
                     } else if hw.llama_server_path.is_some() {
                         BackendChoice::TurboLlamaCpp
+                    } else if model.architecture == "qwen4exp" && hw.vram_free_mib >= 3500 {
+                        BackendChoice::PureRustCuda
                     } else {
                         BackendChoice::PureRustCpu
                     }
-                } else if hw.llama_server_path.is_some() {
-                    BackendChoice::TurboLlamaCpp
-                } else if model.architecture == "qwen4exp" && hw.vram_free_mib >= 3500 {
-                    BackendChoice::PureRustCuda
-                } else {
-                    BackendChoice::PureRustCpu
                 }
-            }
-            BackendChoice::TurboLlamaCpp => {
-                if hw.llama_server_path.is_some() {
-                    BackendChoice::TurboLlamaCpp
-                } else if is_pure_rust_supported(&model.architecture) && hw.vram_free_mib >= 3500 {
-                    BackendChoice::PureRustCuda
-                } else {
-                    BackendChoice::PureRustCpu
+                BackendChoice::TurboLlamaCpp => {
+                    if hw.llama_server_path.is_some() {
+                        BackendChoice::TurboLlamaCpp
+                    } else if is_pure_rust_supported(&model.architecture) && hw.vram_free_mib >= 3500
+                    {
+                        BackendChoice::PureRustCuda
+                    } else {
+                        BackendChoice::PureRustCpu
+                    }
                 }
-            }
-            BackendChoice::PureRustCuda => {
-                if hw.vram_total_mib > 0 {
-                    BackendChoice::PureRustCuda
-                } else {
-                    BackendChoice::PureRustCpu
+                BackendChoice::PureRustCuda => {
+                    if hw.vram_total_mib > 0 {
+                        BackendChoice::PureRustCuda
+                    } else {
+                        BackendChoice::PureRustCpu
+                    }
                 }
+                BackendChoice::PureRustCpu => BackendChoice::PureRustCpu,
             }
-            BackendChoice::PureRustCpu => BackendChoice::PureRustCpu,
         };
 
         // Target ~88% of free VRAM to prevent Windows WDDM shared-memory spill.
@@ -627,6 +668,14 @@ impl AutoLaunchPlan {
                 (ngl.max(0), 0, 0, reason)
             };
 
+        let file_name_lower = model
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let use_mtp = model.has_mtp || file_name_lower.contains("-mtp");
+
         Self {
             effective_backend,
             ctx_len,
@@ -637,7 +686,7 @@ impl AutoLaunchPlan {
             ctk,
             ctv,
             static_hot_slots,
-            use_mtp: model.has_mtp,
+            use_mtp,
             reason,
         }
     }
@@ -740,6 +789,7 @@ mod tests {
             ram_avail_mib: 12000,
             cpu_threads: 16,
             llama_server_path: Some(PathBuf::from(r"C:\tools\llama-b13070\llama-server.exe")),
+            prism_llama_server_path: None,
         };
 
         let qwen4 = ModelEntry {
@@ -752,6 +802,7 @@ mod tests {
             context_length: 262144,
             has_ple: true,
             has_mtp: true,
+            is_prism_ternary: false,
             total_bytes: 28_700 * 1024 * 1024,
             shard_count: 2,
         };
@@ -782,6 +833,7 @@ mod tests {
             context_length: 32768,
             has_ple: false,
             has_mtp: false,
+            is_prism_ternary: false,
             total_bytes: 3800 * 1024 * 1024,
             shard_count: 1,
         };
@@ -803,6 +855,7 @@ mod tests {
             ram_avail_mib: 12000,
             cpu_threads: 16,
             llama_server_path: Some(PathBuf::from(r"C:\tools\llama-b13070\llama-server.exe")),
+            prism_llama_server_path: None,
         };
 
         let qwen4 = ModelEntry {
@@ -815,6 +868,7 @@ mod tests {
             context_length: 262144,
             has_ple: true,
             has_mtp: true,
+            is_prism_ternary: false,
             total_bytes: 28_700 * 1024 * 1024,
             shard_count: 2,
         };
@@ -841,6 +895,7 @@ mod tests {
             context_length: 131072,
             has_ple: false,
             has_mtp: false,
+            is_prism_ternary: false,
             total_bytes: 16_000 * 1024 * 1024,
             shard_count: 1,
         };
@@ -868,6 +923,7 @@ mod tests {
             context_length: 32768,
             has_ple: false,
             has_mtp: false,
+            is_prism_ternary: false,
             total_bytes: 4_000_000_000,
             shard_count: 1,
         };
@@ -888,5 +944,95 @@ mod tests {
             mk("Meta-Llama-3.1-8B-Instruct", "llama").reasoning_capability(),
             ReasoningCapability::None
         );
+    }
+
+    #[test]
+    fn detects_prism_ternary_from_filename_or_tensor_type_and_plans_offload() {
+        use qwen4_core::gguf::{MetadataValue, TensorInfo};
+        use std::collections::HashMap;
+
+        let make_gguf = |ggml_type: u32| -> GgufFile {
+            let mut metadata = HashMap::new();
+            metadata.insert(
+                "general.architecture".to_string(),
+                MetadataValue::Str("qwen3".to_string()),
+            );
+            metadata.insert(
+                "qwen3.block_count".to_string(),
+                MetadataValue::UInt32(36),
+            );
+            metadata.insert(
+                "qwen3.context_length".to_string(),
+                MetadataValue::UInt32(32768),
+            );
+            GgufFile {
+                version: 3,
+                tensor_count: 1,
+                metadata,
+                tensors: vec![TensorInfo {
+                    name: "blk.0.attn_q.weight".to_string(),
+                    dims: vec![4096, 4096],
+                    ggml_type,
+                    offset: 0,
+                }],
+                data_offset: 32,
+            }
+        };
+
+        let by_ptq_name = ModelEntry::from_parsed_gguf(
+            Path::new("PrismML-Bonsai-8B-PTQ1_0.gguf"),
+            &make_gguf(0),
+            6_230_000_000,
+            1,
+        );
+        assert!(by_ptq_name.is_prism_ternary);
+
+        let by_pq_name = ModelEntry::from_parsed_gguf(
+            Path::new("PrismML-Bonsai-4B-PQ2_0-mtp.gguf"),
+            &make_gguf(0),
+            2_500_000_000,
+            1,
+        );
+        assert!(by_pq_name.is_prism_ternary);
+        assert!(by_pq_name.has_mtp);
+
+        let by_tensor_type = ModelEntry::from_parsed_gguf(
+            Path::new("Bonsai-Custom-Weights.gguf"),
+            &make_gguf(40),
+            6_230_000_000,
+            1,
+        );
+        assert!(by_tensor_type.is_prism_ternary);
+
+        let standard = ModelEntry::from_parsed_gguf(
+            Path::new("Qwen3-8B-Q4_K_M.gguf"),
+            &make_gguf(12),
+            4_800_000_000,
+            1,
+        );
+        assert!(!standard.is_prism_ternary);
+
+        let hw = HardwareProfile {
+            gpu_name: Some("NVIDIA GeForce RTX 3050 6GB".to_string()),
+            vram_total_mib: 6144,
+            vram_free_mib: 5056,
+            ram_total_mib: 16384,
+            ram_avail_mib: 12000,
+            cpu_threads: 16,
+            llama_server_path: None,
+            prism_llama_server_path: Some(PathBuf::from(
+                r"C:\Users\Test\AppData\Local\MoEForAll\runtimes-prism\llama-server.exe",
+            )),
+        };
+
+        let partial_plan = AutoLaunchPlan::recommend(&by_ptq_name, &hw, BackendChoice::Auto);
+        assert_eq!(partial_plan.effective_backend, BackendChoice::TurboLlamaCpp);
+        assert_eq!(partial_plan.ctx_len, 16384);
+        assert!(partial_plan.n_gpu_layers > 0 && partial_plan.n_gpu_layers < 36);
+
+        let full_plan = AutoLaunchPlan::recommend(&by_pq_name, &hw, BackendChoice::Auto);
+        assert_eq!(full_plan.effective_backend, BackendChoice::TurboLlamaCpp);
+        assert_eq!(full_plan.n_gpu_layers, 999);
+        assert!(full_plan.use_mtp);
     }
 }

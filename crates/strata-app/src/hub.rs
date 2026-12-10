@@ -217,6 +217,15 @@ pub fn runtime_install_dir() -> PathBuf {
         .join("runtimes")
 }
 
+/// Return `%LOCALAPPDATA%\MoEForAll\runtimes-prism` (or `./runtimes-prism` fallback).
+pub fn prism_runtime_install_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MoEForAll")
+        .join("runtimes-prism")
+}
+
 /// Format integer counts compactly (e.g. `42100` -> `"42.1k"`, `1250000` -> `"1.2M"`).
 pub fn format_compact_count(n: u64) -> String {
     if n >= 1_000_000 {
@@ -324,6 +333,17 @@ impl HubWorker {
         let tx = self.event_tx.clone();
         self.active_job = Some(thread::spawn(move || {
             let res = auto_fetch_turbo_runtime(has_nvidia_gpu, &cancel, &tx, &ctx);
+            let _ = tx.send(HubEvent::RuntimeFetchFinished(res));
+            ctx.request_repaint();
+        }));
+    }
+
+    pub fn start_prism_runtime_fetch(&mut self, ctx: egui::Context, prefer_cuda: bool) {
+        self.cancel_download.store(false, Ordering::Relaxed);
+        let cancel = Arc::clone(&self.cancel_download);
+        let tx = self.event_tx.clone();
+        self.active_job = Some(thread::spawn(move || {
+            let res = auto_fetch_prism_runtime(prefer_cuda, &cancel, &tx, &ctx);
             let _ = tx.send(HubEvent::RuntimeFetchFinished(res));
             ctx.request_repaint();
         }));
@@ -749,6 +769,8 @@ fn extract_quant_label(canonical: &str) -> String {
             || u == "F32"
             || u.starts_with("TQ")
             || u.starts_with("MXFP")
+            || u.starts_with("PTQ")
+            || u.starts_with("PQ")
     }) {
         if idx > 0 && parts[idx - 1].eq_ignore_ascii_case("UD") {
             return format!("UD-{}", parts[idx]);
@@ -1205,8 +1227,20 @@ fn lookup_selected_asset_sizes(releases_json: &str, selected: &[ReleaseAsset]) -
     total
 }
 
-fn auto_fetch_turbo_runtime(
-    has_nvidia_gpu: bool,
+/// Select Windows x64 `PrismML-Eng/llama.cpp` release assets (`PTQ1_0` / `PQ2_0`).
+pub fn select_prism_release_assets(
+    releases_json: &str,
+    prefer_cuda: bool,
+) -> Result<Vec<ReleaseAsset>, String> {
+    select_llama_release_assets(releases_json, prefer_cuda)
+}
+
+fn fetch_llama_runtime_from_releases(
+    releases_url: &str,
+    install_dir: &Path,
+    status_label: &str,
+    prefer_cuda: bool,
+    selector: fn(&str, bool) -> Result<Vec<ReleaseAsset>, String>,
     cancel: &AtomicBool,
     tx: &Sender<HubEvent>,
     ctx: &egui::Context,
@@ -1216,18 +1250,13 @@ fn auto_fetch_turbo_runtime(
         ctx.request_repaint();
     };
 
-    emit_status("Querying recent llama.cpp releases...");
-    let raw = run_curl_stdout(
-        &["-H", "User-Agent: MoE-For-All"],
-        "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
-        None,
-    )?;
+    emit_status(&format!("Querying recent {} releases...", status_label));
+    let raw = run_curl_stdout(&["-H", "User-Agent: MoE-For-All"], releases_url, None)?;
     let releases_json = std::str::from_utf8(&raw)
         .map_err(|e| format!("GitHub releases response was not valid UTF-8: {}", e))?;
-    let selected = select_llama_release_assets(releases_json, has_nvidia_gpu)?;
+    let selected = selector(releases_json, prefer_cuda)?;
 
-    let install_dir = runtime_install_dir();
-    std::fs::create_dir_all(&install_dir)
+    std::fs::create_dir_all(install_dir)
         .map_err(|e| format!("failed to create {}: {}", install_dir.display(), e))?;
     let total_bytes = lookup_selected_asset_sizes(releases_json, &selected);
     let mut prior = 0u64;
@@ -1288,10 +1317,57 @@ fn auto_fetch_turbo_runtime(
 
     let exe_path = install_dir.join("llama-server.exe");
     if exe_path.is_file() {
-        Ok(exe_path)
-    } else {
-        Ok(install_dir)
+        return Ok(exe_path);
     }
+    if let Ok(entries) = std::fs::read_dir(install_dir) {
+        for entry in entries.flatten() {
+            let nested = entry.path().join("llama-server.exe");
+            if nested.is_file() {
+                return Ok(nested);
+            }
+        }
+    }
+    Ok(install_dir.to_path_buf())
+}
+
+fn auto_fetch_turbo_runtime(
+    has_nvidia_gpu: bool,
+    cancel: &AtomicBool,
+    tx: &Sender<HubEvent>,
+    ctx: &egui::Context,
+) -> Result<PathBuf, String> {
+    let install_dir = runtime_install_dir();
+    fetch_llama_runtime_from_releases(
+        "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=10",
+        &install_dir,
+        "llama.cpp",
+        has_nvidia_gpu,
+        select_llama_release_assets,
+        cancel,
+        tx,
+        ctx,
+    )
+}
+
+/// Download, SHA-256 verify, Zip-Slip validate, and extract `PrismML-Eng/llama.cpp`
+/// (`PTQ1_0` / `PQ2_0` ternary support) into `%LOCALAPPDATA%\MoEForAll\runtimes-prism`.
+pub fn auto_fetch_prism_runtime(
+    prefer_cuda: bool,
+    cancel: &AtomicBool,
+    tx: &Sender<HubEvent>,
+    ctx: &egui::Context,
+) -> Result<PathBuf, String> {
+    let install_dir = prism_runtime_install_dir();
+    fetch_llama_runtime_from_releases(
+        "https://api.github.com/repos/PrismML-Eng/llama.cpp/releases?per_page=5",
+        &install_dir,
+        "PrismML llama.cpp",
+        prefer_cuda,
+        select_prism_release_assets,
+        cancel,
+        tx,
+        ctx,
+    )
 }
 
 #[cfg(test)]
@@ -1308,6 +1384,7 @@ mod tests {
             ram_avail_mib: 12000,
             cpu_threads: 16,
             llama_server_path: None,
+            prism_llama_server_path: None,
         };
         const GB: u64 = 1024 * 1024 * 1024;
 
@@ -1554,5 +1631,58 @@ mod tests {
 
         let _ = std::fs::remove_file(&file_path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn select_prism_release_assets_picks_prism_cuda_and_cpu_windows_zips() {
+        let prism_releases_json = r#"[
+            {
+                "tag_name": "prism-b12335-2a9effa",
+                "draft": false,
+                "assets": [
+                    {
+                        "name": "cudart-llama-bin-win-cuda-12.4-x64.zip",
+                        "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/cudart-llama-bin-win-cuda-12.4-x64.zip",
+                        "digest": "sha256:8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4de0000000001"
+                    },
+                    {
+                        "name": "cudart-llama-bin-win-cuda-13.3-x64.zip",
+                        "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/cudart-llama-bin-win-cuda-13.3-x64.zip",
+                        "digest": "sha256:1462a050eb4c684921ba51dcc4cc488a036674c3e73e9945ee705b0000000002"
+                    },
+                    {
+                        "name": "llama-prism-b12335-2a9effa-bin-win-cpu-x64.zip",
+                        "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/llama-prism-b12335-2a9effa-bin-win-cpu-x64.zip",
+                        "digest": "sha256:8898044e71548bb74e2168351461e55335127dcba45b92f235a4030000000003"
+                    },
+                    {
+                        "name": "llama-prism-b12335-2a9effa-bin-win-cuda-12.4-x64.zip",
+                        "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/llama-prism-b12335-2a9effa-bin-win-cuda-12.4-x64.zip",
+                        "digest": "sha256:c1ee4f4cbb47e1a55566318da066047bd0a89083587bdb825be3d40000000004"
+                    },
+                    {
+                        "name": "llama-prism-b12335-2a9effa-bin-win-cuda-13.3-x64.zip",
+                        "browser_download_url": "https://github.com/PrismML-Eng/llama.cpp/releases/download/prism-b12335-2a9effa/llama-prism-b12335-2a9effa-bin-win-cuda-13.3-x64.zip",
+                        "digest": "sha256:26f8f2af914f3d5689c09f3f8fd10b7f758a83a511448e1310edd50000000005"
+                    }
+                ]
+            }
+        ]"#;
+
+        let cuda_assets = select_prism_release_assets(prism_releases_json, true).unwrap();
+        assert_eq!(cuda_assets.len(), 2);
+        assert_eq!(
+            cuda_assets[0].0,
+            "llama-prism-b12335-2a9effa-bin-win-cuda-12.4-x64.zip"
+        );
+        assert_eq!(cuda_assets[1].0, "cudart-llama-bin-win-cuda-12.4-x64.zip");
+
+        let cpu_assets = select_prism_release_assets(prism_releases_json, false).unwrap();
+        assert_eq!(cpu_assets.len(), 1);
+        assert_eq!(
+            cpu_assets[0].0,
+            "llama-prism-b12335-2a9effa-bin-win-cpu-x64.zip"
+        );
+        assert!(prism_runtime_install_dir().ends_with("runtimes-prism"));
     }
 }

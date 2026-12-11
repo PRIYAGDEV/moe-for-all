@@ -135,9 +135,22 @@ fn context_usage_summary(used: usize, total: usize) -> (usize, f32) {
     (left, frac)
 }
 
-fn estimate_context_tokens(messages: &[ChatMessage]) -> usize {
+const SYSTEM_PROMPT_PRESETS: [(&str, &str); 4] = [
+    ("Clear", ""),
+    (
+        "Coder",
+        "You are an expert software engineer. Write clean, complete, bug-free code with concise explanations.",
+    ),
+    ("Concise", "Be direct, accurate, and concise. Skip filler."),
+    (
+        "Direct",
+        "Answer directly and thoroughly without unnecessary caveats.",
+    ),
+];
+
+fn estimate_context_tokens(messages: &[ChatMessage], system_prompt: &str) -> usize {
     let total_chars: usize = messages.iter().map(|m| m.content.chars().count()).sum();
-    total_chars / 4
+    (total_chars / 4) + (system_prompt.trim().len() / 4)
 }
 
 fn format_with_commas(n: usize) -> String {
@@ -240,6 +253,8 @@ struct MoeForAllApp {
 
     messages: Vec<ChatMessage>,
     composer: String,
+    system_prompt: String,
+    show_system_prompt_bar: bool,
     copied_flash_until: Option<Instant>,
 }
 
@@ -324,6 +339,8 @@ impl MoeForAllApp {
             runtime_status: String::new(),
             messages: Vec::new(),
             composer: String::new(),
+            system_prompt: String::new(),
+            show_system_prompt_bar: false,
             copied_flash_until: None,
         }
     }
@@ -462,7 +479,8 @@ impl MoeForAllApp {
                     self.live_tok_s = tok_s;
                     self.last_tps = tok_s;
                     self.gen_started_at = None;
-                    let fallback_ctx = estimate_context_tokens(&self.messages).max(tokens);
+                    let fallback_ctx =
+                        estimate_context_tokens(&self.messages, &self.system_prompt).max(tokens);
                     self.ctx_used_tokens = ctx_used
                         .filter(|&c| c > 0)
                         .unwrap_or(fallback_ctx);
@@ -713,7 +731,7 @@ impl MoeForAllApp {
             return;
         }
         let request_messages = self.messages.clone();
-        self.ctx_used_tokens = estimate_context_tokens(&request_messages);
+        self.ctx_used_tokens = estimate_context_tokens(&request_messages, &self.system_prompt);
         self.messages.push(ChatMessage {
             role: "assistant".to_string(),
             content: String::new(),
@@ -725,6 +743,7 @@ impl MoeForAllApp {
         self.backend.reset_cancel();
         self.backend.send(AppCommand::Generate {
             messages: request_messages,
+            system_prompt: self.system_prompt.clone(),
             max_tokens: self.max_tokens,
             temperature: self.temperature,
             reasoning: self.reasoning_mode,
@@ -1051,6 +1070,36 @@ impl MoeForAllApp {
                     .color(TEXT_MUTED),
             );
         }
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("System Prompt").strong().size(13.5));
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(8))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.render_system_prompt_presets(ui);
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.system_prompt)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(4)
+                        .hint_text("Optional system instructions prepended to every chat turn..."),
+                );
+                let sys_trimmed = self.system_prompt.trim();
+                let hint = if sys_trimmed.is_empty() {
+                    "Empty — no system message sent.".to_string()
+                } else {
+                    format!(
+                        "Active (~{} tokens, {} chars)",
+                        sys_trimmed.len() / 4,
+                        sys_trimmed.chars().count()
+                    )
+                };
+                ui.label(RichText::new(hint).size(10.5).color(TEXT_MUTED));
+            });
 
         ui.add_space(8.0);
         if ui
@@ -1840,6 +1889,36 @@ impl MoeForAllApp {
         });
 
         ui.add_space(8.0);
+        ui.label(RichText::new("System Prompt").strong().size(13.5));
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(8))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                self.render_system_prompt_presets(ui);
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.system_prompt)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(4)
+                        .hint_text("Optional system instructions prepended to every chat turn..."),
+                );
+                let sys_trimmed = self.system_prompt.trim();
+                let hint = if sys_trimmed.is_empty() {
+                    "Empty — no system message sent.".to_string()
+                } else {
+                    format!(
+                        "Active (~{} tokens, {} chars)",
+                        sys_trimmed.len() / 4,
+                        sys_trimmed.chars().count()
+                    )
+                };
+                ui.label(RichText::new(hint).size(10.5).color(TEXT_MUTED));
+            });
+
+        ui.add_space(8.0);
         if ui
             .add_enabled(
                 !self.is_generating,
@@ -1887,6 +1966,100 @@ impl MoeForAllApp {
                 }
             }
         });
+    }
+
+    fn render_system_prompt_presets(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(7.0, 2.5);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (label, preset) in SYSTEM_PROMPT_PRESETS {
+                let active = !preset.is_empty() && self.system_prompt.trim() == preset;
+                let chip = egui::Button::new(
+                    RichText::new(label)
+                        .size(10.5)
+                        .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                )
+                .fill(if active { BG_INPUT } else { Color32::TRANSPARENT })
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    if active { ACCENT_CYAN } else { BORDER_SUBTLE },
+                ))
+                .corner_radius(CornerRadius::same(5));
+                if ui
+                    .add(chip)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    self.system_prompt = preset.to_string();
+                }
+            }
+        });
+    }
+
+    fn render_sys_pill(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().button_padding = egui::vec2(6.0, 3.0);
+        let has_sys = !self.system_prompt.trim().is_empty();
+        let active = self.show_system_prompt_bar || has_sys;
+        let label = if has_sys { "Sys •" } else { "Sys" };
+        let pill = egui::Button::new(
+            RichText::new(label)
+                .size(10.5)
+                .color(if active { TEXT_PRIMARY } else { TEXT_MUTED }),
+        )
+        .fill(if active { BG_INPUT } else { Color32::TRANSPARENT })
+        .stroke(Stroke::new(
+            1.0_f32,
+            if active { ACCENT_CYAN } else { BORDER_SUBTLE },
+        ))
+        .corner_radius(CornerRadius::same(5));
+        if ui
+            .add(pill)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Toggle System Prompt bar (also editable in API & Settings)")
+            .clicked()
+        {
+            self.show_system_prompt_bar = !self.show_system_prompt_bar;
+        }
+    }
+
+    fn render_collapsible_system_prompt_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.show_system_prompt_bar {
+            return;
+        }
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .stroke(Stroke::new(1.0_f32, ACCENT_CYAN.linear_multiply(0.6)))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("System Prompt")
+                            .strong()
+                            .size(11.5)
+                            .color(TEXT_PRIMARY),
+                    );
+                    self.render_system_prompt_presets(ui);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(6.0, 2.0);
+                        if ui
+                            .small_button("Hide")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.show_system_prompt_bar = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.system_prompt)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(2)
+                        .hint_text("Optional system prompt prepended before chat history..."),
+                );
+            });
+        ui.add_space(6.0);
     }
 
     fn render_reasoning_controls(&mut self, ui: &mut egui::Ui) {
@@ -2221,6 +2394,7 @@ impl eframe::App for MoeForAllApp {
                     }
                     ui.vertical(|ui| {
                         ui.set_width(col_w);
+                        self.render_collapsible_system_prompt_bar(ui);
                         egui::Frame::new()
                             .fill(BG_PANEL)
                             .corner_radius(CornerRadius::same(12))
@@ -2237,9 +2411,9 @@ impl eframe::App for MoeForAllApp {
 
                                 ui.horizontal(|ui| {
                                     let controls_w = match self.reasoning_cap {
-                                        ReasoningCapability::ToggleAndEffort => 210.0,
-                                        ReasoningCapability::EffortOnly => 176.0,
-                                        ReasoningCapability::None => 112.0,
+                                        ReasoningCapability::ToggleAndEffort => 256.0,
+                                        ReasoningCapability::EffortOnly => 222.0,
+                                        ReasoningCapability::None => 158.0,
                                     };
                                     let input_w = (ui.available_width() - controls_w).max(200.0);
                                     ui.add_sized(
@@ -2291,7 +2465,11 @@ impl eframe::App for MoeForAllApp {
                                         }
 
                                         ui.add_space(4.0);
-                                        self.render_reasoning_controls(ui);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 4.0;
+                                            self.render_sys_pill(ui);
+                                            self.render_reasoning_controls(ui);
+                                        });
                                     });
                                 });
 
@@ -3249,5 +3427,19 @@ mod tests {
             format_runtime_progress_bar(0, 0, 0.0, "Querying recent releases...");
         assert_eq!(frac_init, 0.0);
         assert_eq!(text_init, "Querying recent releases...");
+    }
+
+    #[test]
+    fn estimate_context_tokens_includes_system_prompt() {
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "12345678".to_string(),
+        }];
+        assert_eq!(estimate_context_tokens(&msgs, ""), 2);
+        assert_eq!(estimate_context_tokens(&msgs, "   "), 2);
+        assert_eq!(
+            estimate_context_tokens(&msgs, "Be direct, accurate, and concise. Skip filler."),
+            2 + ("Be direct, accurate, and concise. Skip filler.".len() / 4)
+        );
     }
 }

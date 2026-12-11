@@ -71,6 +71,7 @@ pub enum AppCommand {
     Unload,
     Generate {
         messages: Vec<ChatMessage>,
+        system_prompt: String,
         max_tokens: usize,
         temperature: f32,
         reasoning: ReasoningMode,
@@ -327,6 +328,49 @@ pub fn parse_sse_context_usage(line: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Prepend a trimmed `"system"` message when `system_prompt` is non-empty.
+pub fn with_system_prompt(messages: &[ChatMessage], system_prompt: &str) -> Vec<ChatMessage> {
+    let trimmed = system_prompt.trim();
+    if trimmed.is_empty() {
+        messages.to_vec()
+    } else {
+        let mut out = Vec::with_capacity(messages.len() + 1);
+        out.push(ChatMessage {
+            role: "system".to_string(),
+            content: trimmed.to_string(),
+        });
+        out.extend_from_slice(messages);
+        out
+    }
+}
+
+/// Build the OpenAI-compatible `/v1/chat/completions` JSON request body for `llama-server`.
+pub fn build_turbo_chat_body(
+    model_name: &str,
+    messages: &[ChatMessage],
+    system_prompt: &str,
+    max_tokens: usize,
+    temperature: f32,
+    reasoning: ReasoningMode,
+    reasoning_cap: ReasoningCapability,
+) -> serde_json::Value {
+    let effective_messages = with_system_prompt(messages, system_prompt);
+    let mut body = serde_json::json!({
+        "model": model_name,
+        "messages": effective_messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "temperature": temperature,
+    });
+    if max_tokens > 0 {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
+        }
+    }
+    apply_reasoning_params(&mut body, reasoning, reasoning_cap);
+    body
 }
 
 /// Format multi-turn `messages` into a model-appropriate chat prompt for
@@ -641,6 +685,7 @@ fn run_worker(
             }
             AppCommand::Generate {
                 messages,
+                system_prompt,
                 max_tokens,
                 temperature,
                 reasoning,
@@ -659,6 +704,7 @@ fn run_worker(
                         match stream_turbo_chat(
                             model_name,
                             &messages,
+                            &system_prompt,
                             max_tokens,
                             temperature,
                             reasoning,
@@ -689,7 +735,8 @@ fn run_worker(
                         cuda,
                         ctx_len,
                     } => {
-                        let prompt = format_chat_prompt(&messages, &active_arch);
+                        let effective_messages = with_system_prompt(&messages, &system_prompt);
+                        let prompt = format_chat_prompt(&effective_messages, &active_arch);
                         let eff_max = if max_tokens == 0 { *ctx_len } else { max_tokens };
                         let t0 = Instant::now();
                         let mut tokens = 0usize;
@@ -715,7 +762,7 @@ fn run_worker(
                         match res {
                             Ok(stats) => {
                                 let (out_tokens, tok_s, ctx_used) = finalize_generation_metrics(
-                                    &messages,
+                                    &effective_messages,
                                     generated_chars,
                                     stats.generated_tokens.max(tokens),
                                     stats.decode_tok_s,
@@ -738,7 +785,8 @@ fn run_worker(
                         }
                     }
                     LoadedBackend::PureRustLlama { model, ctx_len } => {
-                        let prompt = format_chat_prompt(&messages, &active_arch);
+                        let effective_messages = with_system_prompt(&messages, &system_prompt);
+                        let prompt = format_chat_prompt(&effective_messages, &active_arch);
                         let eff_max = if max_tokens == 0 { *ctx_len } else { max_tokens };
                         let t0 = Instant::now();
                         let mut tokens = 0usize;
@@ -752,7 +800,7 @@ fn run_worker(
                         match res {
                             Ok(stats) => {
                                 let (out_tokens, tok_s, ctx_used) = finalize_generation_metrics(
-                                    &messages,
+                                    &effective_messages,
                                     generated_chars,
                                     stats.generated_tokens.max(tokens),
                                     stats.decode_tok_s,
@@ -872,6 +920,19 @@ fn slot_cache_dir() -> PathBuf {
         .join("slot-cache")
 }
 
+fn turbo_ngl_args(n_gpu_layers: i32) -> Vec<String> {
+    if n_gpu_layers < 0 {
+        vec![
+            "-ngl".to_string(),
+            "99".to_string(),
+            "-fit".to_string(),
+            "on".to_string(),
+        ]
+    } else {
+        vec!["-ngl".to_string(), n_gpu_layers.to_string()]
+    }
+}
+
 fn launch_turbo_server(
     model: &ModelEntry,
     plan: &AutoLaunchPlan,
@@ -905,8 +966,7 @@ fn launch_turbo_server(
         .arg(plan.ctx_len.to_string())
         .arg("-np")
         .arg("1")
-        .arg("-ngl")
-        .arg(plan.n_gpu_layers.to_string())
+        .args(turbo_ngl_args(plan.n_gpu_layers))
         .arg("-fa")
         .arg("on")
         .arg("--jinja")
@@ -992,6 +1052,7 @@ fn launch_turbo_server(
 fn stream_turbo_chat(
     model_name: &str,
     messages: &[ChatMessage],
+    system_prompt: &str,
     max_tokens: usize,
     temperature: f32,
     reasoning: ReasoningMode,
@@ -1004,19 +1065,16 @@ fn stream_turbo_chat(
         "http://{}:{}/v1/chat/completions",
         LLAMA_SERVER_HOST, LLAMA_SERVER_PORT
     );
-    let mut body = serde_json::json!({
-        "model": model_name,
-        "messages": messages,
-        "stream": true,
-        "stream_options": { "include_usage": true },
-        "temperature": temperature,
-    });
-    if max_tokens > 0 {
-        if let Some(obj) = body.as_object_mut() {
-            obj.insert("max_tokens".to_string(), serde_json::json!(max_tokens));
-        }
-    }
-    apply_reasoning_params(&mut body, reasoning, reasoning_cap);
+    let effective_messages = with_system_prompt(messages, system_prompt);
+    let body = build_turbo_chat_body(
+        model_name,
+        messages,
+        system_prompt,
+        max_tokens,
+        temperature,
+        reasoning,
+        reasoning_cap,
+    );
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
@@ -1114,7 +1172,7 @@ fn stream_turbo_chat(
         .map(|t| t.elapsed())
         .unwrap_or_else(|| req_start.elapsed());
     let (out_tokens, out_tps, out_ctx) = finalize_generation_metrics(
-        messages,
+        &effective_messages,
         generated_chars,
         final_tokens,
         reported_tps,
@@ -1288,5 +1346,58 @@ mod tests {
         assert_eq!(turbo_cache_ram_mib(20_480), "512");
         assert_eq!(turbo_cache_ram_mib(32_768), "2048");
         assert!(slot_cache_dir().ends_with("slot-cache"));
+    }
+
+    #[test]
+    fn system_prompt_prepended_when_non_empty_and_omitted_when_empty() {
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Hello".to_string(),
+        }];
+
+        // Empty / whitespace system prompt omitted in both Turbo JSON and format_chat_prompt
+        let empty_body = build_turbo_chat_body(
+            "demo",
+            &msgs,
+            "   \n\t ",
+            0,
+            0.7,
+            ReasoningMode::Off,
+            ReasoningCapability::None,
+        );
+        let empty_arr = empty_body["messages"].as_array().unwrap();
+        assert_eq!(empty_arr.len(), 1);
+        assert_eq!(empty_arr[0]["role"], "user");
+        assert_eq!(empty_arr[0]["content"], "Hello");
+
+        let empty_prompt = format_chat_prompt(&with_system_prompt(&msgs, ""), "qwen4exp");
+        assert!(!empty_prompt.contains("<|im_start|>system"));
+
+        // Non-empty system prompt prepended and trimmed in both Turbo JSON and format_chat_prompt
+        let sys = "  Be direct, accurate, and concise.  ";
+        let with_sys_body = build_turbo_chat_body(
+            "demo",
+            &msgs,
+            sys,
+            512,
+            0.2,
+            ReasoningMode::Off,
+            ReasoningCapability::None,
+        );
+        let sys_arr = with_sys_body["messages"].as_array().unwrap();
+        assert_eq!(sys_arr.len(), 2);
+        assert_eq!(sys_arr[0]["role"], "system");
+        assert_eq!(sys_arr[0]["content"], "Be direct, accurate, and concise.");
+        assert_eq!(sys_arr[1]["role"], "user");
+        assert_eq!(sys_arr[1]["content"], "Hello");
+
+        let qwen_sys = format_chat_prompt(&with_system_prompt(&msgs, sys), "qwen4exp");
+        assert!(qwen_sys.starts_with("<|im_start|>system\nBe direct, accurate, and concise.<|im_end|>\n<|im_start|>user\nHello<|im_end|>"));
+    }
+
+    #[test]
+    fn turbo_ngl_args_handles_prism_fit_sentinel_and_explicit_layers() {
+        assert_eq!(turbo_ngl_args(-1), vec!["-ngl", "99", "-fit", "on"]);
+        assert_eq!(turbo_ngl_args(24), vec!["-ngl", "24"]);
     }
 }

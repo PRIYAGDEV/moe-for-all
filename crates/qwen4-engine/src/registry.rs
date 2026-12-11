@@ -585,7 +585,10 @@ impl AutoLaunchPlan {
         // Target ~88% of free VRAM to prevent Windows WDDM shared-memory spill.
         let vram_budget_mib = ((hw.vram_free_mib as f64) * 0.88) as u64;
         let constrained_vram = hw.vram_total_mib > 0 && hw.vram_total_mib <= 8192;
-        let (ctk, ctv) = if is_hybrid || constrained_vram {
+        let (ctk, ctv) = if model.is_prism_ternary {
+            // PrismML rotated PTQ1_0 / PQ2_0 activations degrade under q8_0 KV quantization.
+            ("f16".to_string(), "f16".to_string())
+        } else if is_hybrid || constrained_vram {
             ("q8_0".to_string(), "q8_0".to_string())
         } else {
             ("f16".to_string(), "f16".to_string())
@@ -616,6 +619,12 @@ impl AutoLaunchPlan {
                         threads, ctx_len
                     ),
                 )
+            } else if model.is_prism_ternary {
+                let reason = format!(
+                    "{:?}: PrismML auto-fit GPU layers (-fit on, ctx={}, kv={}/{})",
+                    effective_backend, ctx_len, ctk, ctv
+                );
+                (-1, 0, 0, reason)
             } else if model.expert_count > 0 {
                 let target_vram = ((hw.vram_free_mib * 88) / 100).saturating_sub(extra_kv_mib);
                 let gpu_moe_layers = if model.architecture == "qwen4exp" || model.has_ple {
@@ -1028,11 +1037,24 @@ mod tests {
         let partial_plan = AutoLaunchPlan::recommend(&by_ptq_name, &hw, BackendChoice::Auto);
         assert_eq!(partial_plan.effective_backend, BackendChoice::TurboLlamaCpp);
         assert_eq!(partial_plan.ctx_len, 16384);
-        assert!(partial_plan.n_gpu_layers > 0 && partial_plan.n_gpu_layers < 36);
+        assert_eq!(partial_plan.ctk, "f16");
+        assert_eq!(partial_plan.ctv, "f16");
+        assert_eq!(partial_plan.n_gpu_layers, -1);
 
         let full_plan = AutoLaunchPlan::recommend(&by_pq_name, &hw, BackendChoice::Auto);
         assert_eq!(full_plan.effective_backend, BackendChoice::TurboLlamaCpp);
-        assert_eq!(full_plan.n_gpu_layers, 999);
+        assert_eq!(full_plan.ctk, "f16");
+        assert_eq!(full_plan.ctv, "f16");
+        assert_eq!(full_plan.n_gpu_layers, -1);
         assert!(full_plan.use_mtp);
+
+        // Non-Prism model on 6 GB GPU still uses q8_0 KV cache
+        let std_hw = HardwareProfile {
+            llama_server_path: Some(PathBuf::from("llama-server.exe")),
+            ..hw
+        };
+        let std_plan = AutoLaunchPlan::recommend(&standard, &std_hw, BackendChoice::Auto);
+        assert_eq!(std_plan.ctk, "q8_0");
+        assert_eq!(std_plan.ctv, "q8_0");
     }
 }

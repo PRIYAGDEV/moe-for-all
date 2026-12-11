@@ -16,9 +16,10 @@ use hub::{
     HubWorker,
 };
 use qwen4_engine::registry::{
-    AutoLaunchPlan, BackendChoice, HardwareProfile, ModelEntry, ReasoningCapability,
+    inspect_lora_gguf, AutoLaunchPlan, BackendChoice, HardwareProfile, LoraEntry, ModelEntry,
+    ReasoningCapability,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -43,6 +44,8 @@ const STARTER_PROMPTS: [&str; 3] = [
     "Build a 3D Three.js interactive page",
     "Explain MoE routing in 5 bullets",
 ];
+
+const DEFAULT_CYBER_LORA_PATH: &str = r"D:\Qwen4-35B-A3B-Cyber-LoRA.gguf";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SidebarTab {
@@ -190,6 +193,23 @@ fn fit_badge_colors(level: FitLevel) -> (&'static str, Color32) {
     }
 }
 
+fn lora_matches_model(
+    lora_path_input: &str,
+    lora_info: Option<&LoraEntry>,
+    model: &ModelEntry,
+) -> bool {
+    let trimmed = lora_path_input.trim();
+    if trimmed.is_empty() || !Path::new(trimmed).exists() {
+        return false;
+    }
+    match lora_info {
+        Some(info) => {
+            info.architecture == "unknown" || info.architecture.eq_ignore_ascii_case(&model.architecture)
+        }
+        None => model.architecture.eq_ignore_ascii_case("qwen4exp"),
+    }
+}
+
 struct MoeForAllApp {
     backend: BackendHandle,
     hub_worker: HubWorker,
@@ -212,6 +232,10 @@ struct MoeForAllApp {
     temperature: f32,
     reasoning_mode: ReasoningMode,
     reasoning_cap: ReasoningCapability,
+    lora_path_input: String,
+    lora_scale: f32,
+    lora_enabled: bool,
+    lora_info: Option<LoraEntry>,
 
     active_model: Option<String>,
     active_backend_label: String,
@@ -282,6 +306,17 @@ impl MoeForAllApp {
                 Err(e) => (None, false, Some(e)),
             };
 
+        let default_lora = Path::new(DEFAULT_CYBER_LORA_PATH);
+        let (lora_path_input, lora_enabled, lora_info) = if default_lora.exists() {
+            (
+                DEFAULT_CYBER_LORA_PATH.to_string(),
+                true,
+                inspect_lora_gguf(default_lora),
+            )
+        } else {
+            (String::new(), false, None)
+        };
+
         Self {
             backend,
             hub_worker,
@@ -302,6 +337,10 @@ impl MoeForAllApp {
             temperature: 0.7,
             reasoning_mode: ReasoningMode::Off,
             reasoning_cap: ReasoningCapability::None,
+            lora_path_input,
+            lora_scale: 1.0,
+            lora_enabled,
+            lora_info,
             active_model: None,
             active_backend_label: "No Model".to_string(),
             loaded_model_path: None,
@@ -673,6 +712,51 @@ impl MoeForAllApp {
         Some(plan)
     }
 
+    fn refresh_lora_info(&mut self) {
+        let trimmed = self.lora_path_input.trim();
+        self.lora_info = if trimmed.is_empty() {
+            None
+        } else {
+            inspect_lora_gguf(Path::new(trimmed))
+        };
+    }
+
+    fn clear_lora(&mut self) {
+        self.lora_path_input.clear();
+        self.lora_enabled = false;
+        self.lora_scale = 1.0;
+        self.lora_info = None;
+        if self.active_model.is_some() {
+            self.status_text = "LoRA cleared — click Unload -> Load to apply.".to_string();
+        }
+    }
+
+    fn model_matches_lora(&self, model: &ModelEntry) -> bool {
+        lora_matches_model(&self.lora_path_input, self.lora_info.as_ref(), model)
+    }
+
+    fn effective_lora_for_model(&self, model: &ModelEntry) -> Option<PathBuf> {
+        if !self.lora_enabled {
+            return None;
+        }
+        let trimmed = self.lora_path_input.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = PathBuf::from(trimmed);
+        if !path.exists() {
+            return None;
+        }
+        if let Some(info) = &self.lora_info {
+            if info.architecture != "unknown"
+                && !info.architecture.eq_ignore_ascii_case(&model.architecture)
+            {
+                return None;
+            }
+        }
+        Some(path)
+    }
+
     fn trigger_load(&mut self, idx: usize) {
         if let Some(model) = self.models.get(idx).cloned() {
             self.selected_idx = Some(idx);
@@ -685,14 +769,23 @@ impl MoeForAllApp {
             );
             let predictor = PathBuf::from(r"traces\m1-predictor.json");
             let predictor_path = predictor.is_file().then_some(predictor);
+            let lora_path = self.effective_lora_for_model(&model);
+            let lora_scale = self.lora_scale;
             self.is_loading = true;
             self.pending_load = Some((model.path.clone(), plan.clone()));
-            self.status_text = format!("Loading {}...", model.name);
+            self.status_text = if let Some(lp) = &lora_path {
+                let lora_name = lp.file_stem().and_then(|s| s.to_str()).unwrap_or("LoRA");
+                format!("Loading {} + {}...", model.name, lora_name)
+            } else {
+                format!("Loading {}...", model.name)
+            };
             self.backend.send(AppCommand::LoadModel {
                 model,
                 plan,
                 ctx_override,
                 predictor_path,
+                lora_path,
+                lora_scale,
             });
         }
     }
@@ -869,10 +962,13 @@ impl MoeForAllApp {
                 let mut unload_clicked = false;
                 let mut fetch_prism_clicked = false;
                 let mut cancel_runtime_clicked = false;
+                let mut toggle_lora_clicked: Option<bool> = None;
+                let mut clear_lora_clicked = false;
                 for (idx, m) in self.models.iter().enumerate() {
                     let selected = self.selected_idx == Some(idx);
                     let is_loaded_card = self.active_model.is_some()
                         && self.loaded_model_path.as_ref() == Some(&m.path);
+                    let matches_lora = self.model_matches_lora(m);
                     let border = if is_loaded_card {
                         Stroke::new(2.0_f32, SUCCESS)
                     } else if selected {
@@ -931,6 +1027,25 @@ impl MoeForAllApp {
                                             );
                                         });
                                 }
+                                if matches_lora && self.lora_enabled {
+                                    egui::Frame::new()
+                                        .fill(SUCCESS.linear_multiply(0.18))
+                                        .corner_radius(CornerRadius::same(6))
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .stroke(Stroke::new(1.0_f32, SUCCESS.linear_multiply(0.55)))
+                                        .show(ui, |ui| {
+                                            let badge_txt = if (self.lora_scale - 1.0).abs() > 0.01 {
+                                                format!("LoRA {:.2}x", self.lora_scale)
+                                            } else {
+                                                "LoRA".to_string()
+                                            };
+                                            ui.label(
+                                                RichText::new(badge_txt)
+                                                    .size(10.5)
+                                                    .color(SUCCESS),
+                                            );
+                                        });
+                                }
                                 let gb = m.total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                                 ui.label(
                                     RichText::new(format!(
@@ -944,40 +1059,105 @@ impl MoeForAllApp {
                                 );
                             });
                             ui.add_space(4.0);
-                            if is_loaded_card {
-                                if ui
-                                    .add_enabled(
-                                        !self.is_loading,
-                                        egui::Button::new(
-                                            RichText::new("Unload")
-                                                .strong()
-                                                .color(TEXT_PRIMARY),
+                            ui.horizontal_wrapped(|ui| {
+                                if is_loaded_card {
+                                    if ui
+                                        .add_enabled(
+                                            !self.is_loading,
+                                            egui::Button::new(
+                                                RichText::new("Unload")
+                                                    .strong()
+                                                    .color(TEXT_PRIMARY),
+                                            )
+                                            .fill(DANGER)
+                                            .corner_radius(CornerRadius::same(6)),
                                         )
-                                        .fill(DANGER)
-                                        .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    unload_clicked = true;
-                                }
-                            } else {
-                                let load_btn = ui
-                                    .add_enabled(
-                                        !self.is_loading && !self.is_generating,
-                                        egui::Button::new(
-                                            RichText::new("Load")
-                                                .strong()
-                                                .color(BG_CANVAS),
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        unload_clicked = true;
+                                    }
+                                } else {
+                                    let load_btn = ui
+                                        .add_enabled(
+                                            !self.is_loading && !self.is_generating,
+                                            egui::Button::new(
+                                                RichText::new("Load")
+                                                    .strong()
+                                                    .color(BG_CANVAS),
+                                            )
+                                            .fill(SUCCESS)
+                                            .corner_radius(CornerRadius::same(6)),
                                         )
-                                        .fill(SUCCESS)
-                                        .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if load_btn.clicked() {
-                                    load_clicked = Some(idx);
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if load_btn.clicked() {
+                                        load_clicked = Some(idx);
+                                    }
                                 }
-                            }
+                                if matches_lora {
+                                    let lora_name = self
+                                        .lora_info
+                                        .as_ref()
+                                        .map(|l| l.name.as_str())
+                                        .unwrap_or("LoRA");
+                                    let (toggle_lbl, toggle_fill, toggle_txt_col, tip) =
+                                        if self.lora_enabled {
+                                            (
+                                                "Disable LoRA",
+                                                ACCENT_CYAN.linear_multiply(0.20),
+                                                ACCENT_CYAN,
+                                                format!(
+                                                    "Active on next load: {} (scale {:.2}). Click to disable.",
+                                                    lora_name, self.lora_scale
+                                                ),
+                                            )
+                                        } else {
+                                            (
+                                                "Enable LoRA",
+                                                BG_INPUT,
+                                                TEXT_MUTED,
+                                                format!(
+                                                    "Enable {} (scale {:.2}) for next load.",
+                                                    lora_name, self.lora_scale
+                                                ),
+                                            )
+                                        };
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(toggle_lbl)
+                                                    .size(11.0)
+                                                    .color(toggle_txt_col),
+                                            )
+                                            .fill(toggle_fill)
+                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_text(tip)
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        toggle_lora_clicked = Some(!self.lora_enabled);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Clear")
+                                                    .size(11.0)
+                                                    .color(TEXT_MUTED),
+                                            )
+                                            .fill(BG_INPUT)
+                                            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .on_hover_text("Clear LoRA path & disable")
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .clicked()
+                                    {
+                                        clear_lora_clicked = true;
+                                    }
+                                }
+                            });
                             if m.is_prism_ternary && self.hw.prism_llama_server_path.is_none() {
                                 ui.add_space(4.0);
                                 if ui
@@ -1019,6 +1199,15 @@ impl MoeForAllApp {
                 }
                 if fetch_prism_clicked {
                     self.begin_runtime_fetch(ui.ctx(), true);
+                }
+                if clear_lora_clicked {
+                    self.clear_lora();
+                } else if let Some(next_enabled) = toggle_lora_clicked {
+                    self.lora_enabled = next_enabled;
+                    if self.active_model.is_some() {
+                        self.status_text =
+                            "LoRA setting changed — click Unload -> Load to apply.".to_string();
+                    }
                 }
                 if unload_clicked {
                     self.trigger_unload();
@@ -1875,6 +2064,131 @@ impl MoeForAllApp {
                 .step_by(0.05)
                 .text("Temp"),
         );
+
+        ui.add_space(8.0);
+        ui.label(RichText::new("LoRA Adapter").strong().size(13.5));
+        egui::Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(8))
+            .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut self.lora_enabled, "Enable LoRA").changed()
+                        && self.active_model.is_some()
+                    {
+                        self.status_text =
+                            "LoRA setting changed — click Unload -> Load to apply.".to_string();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(7.0, 3.0);
+                        if ui
+                            .small_button("Clear")
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            self.clear_lora();
+                        }
+                        if Path::new(DEFAULT_CYBER_LORA_PATH).exists()
+                            && self.lora_path_input.trim() != DEFAULT_CYBER_LORA_PATH
+                            && ui
+                                .small_button("Cyber-LoRA")
+                                .on_hover_text(DEFAULT_CYBER_LORA_PATH)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                        {
+                            self.lora_path_input = DEFAULT_CYBER_LORA_PATH.to_string();
+                            self.lora_enabled = true;
+                            self.refresh_lora_info();
+                        }
+                    });
+                });
+
+                let was_empty = self.lora_path_input.trim().is_empty();
+                let path_resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.lora_path_input)
+                        .desired_width(f32::INFINITY)
+                        .hint_text(r"Path to .gguf LoRA (e.g. D:\Qwen4-35B-A3B-Cyber-LoRA.gguf)"),
+                );
+                if path_resp.changed() {
+                    self.refresh_lora_info();
+                    if was_empty && self.lora_info.is_some() {
+                        self.lora_enabled = true;
+                    }
+                    if self.active_model.is_some() {
+                        self.status_text =
+                            "LoRA path changed — click Unload -> Load to apply.".to_string();
+                    }
+                }
+
+                let trimmed_lora = self.lora_path_input.trim();
+                if trimmed_lora.is_empty() {
+                    ui.label(
+                        RichText::new("No LoRA adapter selected.")
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
+                } else if let Some(info) = &self.lora_info {
+                    let mb = info.size_bytes as f64 / (1024.0 * 1024.0);
+                    let col = if self.lora_enabled {
+                        SUCCESS
+                    } else {
+                        TEXT_MUTED
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} ({}, {:.1} MB)",
+                            info.name, info.architecture, mb
+                        ))
+                        .size(10.5)
+                        .color(col),
+                    );
+                } else if Path::new(trimmed_lora).exists() {
+                    ui.label(
+                        RichText::new("Warning: file is not a valid LoRA adapter GGUF")
+                            .size(10.5)
+                            .color(AMBER),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("LoRA file not found at path")
+                            .size(10.5)
+                            .color(DANGER),
+                    );
+                }
+
+                ui.horizontal(|ui| {
+                    let slider_resp = ui.add(
+                        egui::Slider::new(&mut self.lora_scale, 0.1..=2.0)
+                            .step_by(0.05)
+                            .text("Scale"),
+                    );
+                    if slider_resp.changed() && self.active_model.is_some() {
+                        self.status_text =
+                            "LoRA scale changed — click Unload -> Load to apply.".to_string();
+                    }
+                    if (self.lora_scale - 1.0).abs() > 0.01
+                        && ui
+                            .small_button("1.0")
+                            .on_hover_text("Reset LoRA scale to 1.0")
+                            .clicked()
+                    {
+                        self.lora_scale = 1.0;
+                    }
+                });
+
+                let note_color = if self.active_model.is_some() {
+                    AMBER
+                } else {
+                    TEXT_MUTED
+                };
+                ui.label(
+                    RichText::new("Note: changing LoRA requires clicking Unload -> Load.")
+                        .size(10.5)
+                        .color(note_color),
+                );
+            });
 
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -3441,5 +3755,49 @@ mod tests {
             estimate_context_tokens(&msgs, "Be direct, accurate, and concise. Skip filler."),
             2 + ("Be direct, accurate, and concise. Skip filler.".len() / 4)
         );
+    }
+
+    #[test]
+    fn lora_matches_model_respects_architecture_and_file_presence() {
+        let qwen_model = ModelEntry {
+            path: PathBuf::from("Qwen4-35B-A3B.gguf"),
+            name: "Qwen4-35B-A3B".to_string(),
+            architecture: "qwen4exp".to_string(),
+            block_count: 41,
+            mtp_layers: 1,
+            expert_count: 256,
+            context_length: 262144,
+            has_ple: true,
+            has_mtp: true,
+            is_prism_ternary: false,
+            total_bytes: 28_000_000_000,
+            shard_count: 1,
+        };
+        let llama_model = ModelEntry {
+            architecture: "llama".to_string(),
+            ..qwen_model.clone()
+        };
+
+        let tmp = std::env::temp_dir().join(format!("main-lora-match-{}.gguf", std::process::id()));
+        std::fs::write(&tmp, b"GGUF").unwrap();
+        let tmp_str = tmp.to_string_lossy().to_string();
+
+        let info = LoraEntry {
+            name: "Cyber-LoRA".to_string(),
+            path: tmp.clone(),
+            architecture: "qwen4exp".to_string(),
+            size_bytes: 4,
+        };
+
+        assert!(lora_matches_model(&tmp_str, Some(&info), &qwen_model));
+        assert!(!lora_matches_model(&tmp_str, Some(&info), &llama_model));
+        assert!(!lora_matches_model("", Some(&info), &qwen_model));
+        assert!(!lora_matches_model(
+            r"C:\nonexistent\missing-lora.gguf",
+            Some(&info),
+            &qwen_model
+        ));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -213,6 +213,56 @@ pub enum ReasoningCapability {
     EffortOnly,
 }
 
+/// Discovered LoRA adapter GGUF metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LoraEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub architecture: String,
+    pub size_bytes: u64,
+}
+
+fn is_adapter_gguf(gguf: &GgufFile) -> bool {
+    gguf.metadata
+        .get("general.type")
+        .and_then(|v| v.as_str())
+        .map(|s| s.eq_ignore_ascii_case("adapter"))
+        .unwrap_or(false)
+        || gguf
+            .metadata
+            .get("adapter.type")
+            .and_then(|v| v.as_str())
+            .map(|s| s.eq_ignore_ascii_case("lora"))
+            .unwrap_or(false)
+}
+
+/// Inspect a `.gguf` file and return `Some(LoraEntry)` when it declares
+/// `general.type == "adapter"` or `adapter.type == "lora"`.
+pub fn inspect_lora_gguf(path: &Path) -> Option<LoraEntry> {
+    let gguf = read_gguf_metadata_from_file(path).ok()?;
+    if !is_adapter_gguf(&gguf) {
+        return None;
+    }
+    let architecture = gguf.architecture().unwrap_or("unknown").to_string();
+    let fallback_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("lora")
+        .to_string();
+    let name = gguf
+        .name()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or(fallback_name);
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Some(LoraEntry {
+        name,
+        path: path.to_path_buf(),
+        architecture,
+        size_bytes,
+    })
+}
+
 /// Discovered local GGUF model (with split multi-shard files collapsed into 1 entry).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ModelEntry {
@@ -234,8 +284,12 @@ pub struct ModelEntry {
 
 impl ModelEntry {
     /// Build a `ModelEntry` directly from a shard-1 (or single-file) GGUF path.
+    /// Returns `None` for adapter/LoRA GGUFs (`general.type == "adapter"`).
     pub fn from_gguf_path(path: &Path, total_bytes: u64, shard_count: usize) -> Option<Self> {
         let gguf = read_gguf_metadata_from_file(path).ok()?;
+        if is_adapter_gguf(&gguf) {
+            return None;
+        }
         Some(Self::from_parsed_gguf(path, &gguf, total_bytes, shard_count))
     }
 
@@ -1056,5 +1110,77 @@ mod tests {
         let std_plan = AutoLaunchPlan::recommend(&standard, &std_hw, BackendChoice::Auto);
         assert_eq!(std_plan.ctk, "q8_0");
         assert_eq!(std_plan.ctv, "q8_0");
+    }
+
+    fn write_synthetic_lora_gguf(path: &Path, arch: &str, name: &str, include_general_type: bool) {
+        let mut buf = Vec::new();
+        let write_u32 = |b: &mut Vec<u8>, v: u32| b.extend_from_slice(&v.to_le_bytes());
+        let write_u64 = |b: &mut Vec<u8>, v: u64| b.extend_from_slice(&v.to_le_bytes());
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            write_u64(b, s.len() as u64);
+            b.extend_from_slice(s.as_bytes());
+        };
+
+        let kv_count = if include_general_type { 4 } else { 3 };
+        buf.extend_from_slice(b"GGUF");
+        write_u32(&mut buf, 3);
+        write_u64(&mut buf, 0);
+        write_u64(&mut buf, kv_count);
+
+        write_str(&mut buf, "general.architecture");
+        write_u32(&mut buf, 8);
+        write_str(&mut buf, arch);
+
+        write_str(&mut buf, "general.name");
+        write_u32(&mut buf, 8);
+        write_str(&mut buf, name);
+
+        if include_general_type {
+            write_str(&mut buf, "general.type");
+            write_u32(&mut buf, 8);
+            write_str(&mut buf, "adapter");
+        }
+
+        write_str(&mut buf, "adapter.type");
+        write_u32(&mut buf, 8);
+        write_str(&mut buf, "lora");
+
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn scan_models_dir_skips_adapter_ggufs_and_inspect_lora_parses_them() {
+        let root = std::env::temp_dir().join(format!("qwen4_lora_scan_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+
+        let base_model = root.join("Qwen4-35B-A3B.gguf");
+        let adapter_full = root.join("Qwen4-35B-A3B-Cyber-LoRA.gguf");
+        let adapter_type_only = root.join("Custom-Lora-Only.gguf");
+
+        write_synthetic_gguf_header(&base_model, "qwen4exp", "Qwen4-35B-A3B", 41);
+        write_synthetic_lora_gguf(&adapter_full, "qwen4exp", "Qwen4-35B-A3B-Cyber-LoRA", true);
+        write_synthetic_lora_gguf(&adapter_type_only, "llama", "Custom-Lora-Only", false);
+
+        let entries = scan_models_dir(&root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Qwen4-35B-A3B");
+
+        assert!(inspect_lora_gguf(&base_model).is_none());
+
+        let parsed = inspect_lora_gguf(&adapter_full).expect("expected adapter GGUF to parse");
+        assert_eq!(parsed.name, "Qwen4-35B-A3B-Cyber-LoRA");
+        assert_eq!(parsed.architecture, "qwen4exp");
+        assert_eq!(parsed.path, adapter_full);
+        assert_eq!(
+            parsed.size_bytes,
+            std::fs::metadata(&adapter_full).unwrap().len()
+        );
+
+        let parsed_alt =
+            inspect_lora_gguf(&adapter_type_only).expect("expected adapter.type=lora to parse");
+        assert_eq!(parsed_alt.name, "Custom-Lora-Only");
+        assert_eq!(parsed_alt.architecture, "llama");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

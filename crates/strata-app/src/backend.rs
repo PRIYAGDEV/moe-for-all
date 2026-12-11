@@ -15,7 +15,7 @@ use qwen4_engine::registry::{
 };
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -67,6 +67,8 @@ pub enum AppCommand {
         plan: AutoLaunchPlan,
         ctx_override: Option<usize>,
         predictor_path: Option<PathBuf>,
+        lora_path: Option<PathBuf>,
+        lora_scale: f32,
     },
     Unload,
     Generate {
@@ -592,6 +594,8 @@ fn run_worker(
                 mut plan,
                 ctx_override,
                 predictor_path,
+                lora_path,
+                lora_scale,
             } => {
                 apply_ctx_override(&mut plan, ctx_override);
                 cancel_flag.store(false, Ordering::Relaxed);
@@ -614,6 +618,8 @@ fn run_worker(
                         match launch_turbo_server(
                             &model,
                             &plan,
+                            lora_path.as_deref(),
+                            lora_scale,
                             &mut server_child,
                             &cancel_flag,
                         ) {
@@ -621,11 +627,11 @@ fn run_worker(
                                 loaded = LoadedBackend::TurboServer {
                                     model_name: model.name.clone(),
                                 };
-                                let backend_label = if model.is_prism_ternary {
-                                    "PrismML llama.cpp".to_string()
-                                } else {
-                                    "Turbo llama.cpp".to_string()
-                                };
+                                let backend_label = format_turbo_backend_label(
+                                    model.is_prism_ternary,
+                                    lora_path.as_deref(),
+                                    lora_scale,
+                                );
                                 emit(
                                     &event_tx,
                                     &ctx,
@@ -644,41 +650,69 @@ fn run_worker(
                         }
                     }
                     BackendChoice::PureRustCpu => {
-                        match load_pure_rust_model(&model, false, predictor_path.as_deref(), &plan)
-                        {
-                            Ok((backend, label)) => {
-                                loaded = backend;
-                                emit(
-                                    &event_tx,
-                                    &ctx,
-                                    AppEvent::ModelLoaded {
-                                        model_name: model.name,
-                                        backend_label: label,
-                                        vram_note: plan.reason,
-                                        reasoning_cap,
-                                    },
-                                );
+                        if lora_path.is_some() {
+                            emit(
+                                &event_tx,
+                                &ctx,
+                                AppEvent::LoadFailed(
+                                    "LoRA adapters require Turbo (llama.cpp) backend.".to_string(),
+                                ),
+                            );
+                        } else {
+                            match load_pure_rust_model(
+                                &model,
+                                false,
+                                predictor_path.as_deref(),
+                                &plan,
+                            ) {
+                                Ok((backend, label)) => {
+                                    loaded = backend;
+                                    emit(
+                                        &event_tx,
+                                        &ctx,
+                                        AppEvent::ModelLoaded {
+                                            model_name: model.name,
+                                            backend_label: label,
+                                            vram_note: plan.reason,
+                                            reasoning_cap,
+                                        },
+                                    );
+                                }
+                                Err(e) => emit(&event_tx, &ctx, AppEvent::LoadFailed(e)),
                             }
-                            Err(e) => emit(&event_tx, &ctx, AppEvent::LoadFailed(e)),
                         }
                     }
                     BackendChoice::PureRustCuda => {
-                        match load_pure_rust_model(&model, true, predictor_path.as_deref(), &plan)
-                        {
-                            Ok((backend, label)) => {
-                                loaded = backend;
-                                emit(
-                                    &event_tx,
-                                    &ctx,
-                                    AppEvent::ModelLoaded {
-                                        model_name: model.name,
-                                        backend_label: label,
-                                        vram_note: plan.reason,
-                                        reasoning_cap,
-                                    },
-                                );
+                        if lora_path.is_some() {
+                            emit(
+                                &event_tx,
+                                &ctx,
+                                AppEvent::LoadFailed(
+                                    "LoRA adapters require Turbo (llama.cpp) backend.".to_string(),
+                                ),
+                            );
+                        } else {
+                            match load_pure_rust_model(
+                                &model,
+                                true,
+                                predictor_path.as_deref(),
+                                &plan,
+                            ) {
+                                Ok((backend, label)) => {
+                                    loaded = backend;
+                                    emit(
+                                        &event_tx,
+                                        &ctx,
+                                        AppEvent::ModelLoaded {
+                                            model_name: model.name,
+                                            backend_label: label,
+                                            vram_note: plan.reason,
+                                            reasoning_cap,
+                                        },
+                                    );
+                                }
+                                Err(e) => emit(&event_tx, &ctx, AppEvent::LoadFailed(e)),
                             }
-                            Err(e) => emit(&event_tx, &ctx, AppEvent::LoadFailed(e)),
                         }
                     }
                 }
@@ -933,9 +967,58 @@ fn turbo_ngl_args(n_gpu_layers: i32) -> Vec<String> {
     }
 }
 
+/// Format `llama-server` CLI arguments for an optional LoRA GGUF adapter.
+/// Uses `--lora <path>` when `lora_scale` is within `0.01` of `1.0`, or
+/// `--lora-scaled <path>:<scale>` otherwise. Returns empty if `lora_path`
+/// is `None` or does not exist on disk.
+pub fn turbo_lora_args(lora_path: Option<&Path>, lora_scale: f32) -> Vec<String> {
+    let Some(p) = lora_path else {
+        return Vec::new();
+    };
+    if !p.exists() {
+        return Vec::new();
+    }
+    if (lora_scale - 1.0).abs() > 0.01 {
+        vec![
+            "--lora-scaled".to_string(),
+            format!("{}:{:.2}", p.display(), lora_scale),
+        ]
+    } else {
+        vec!["--lora".to_string(), p.display().to_string()]
+    }
+}
+
+fn format_turbo_backend_label(
+    is_prism_ternary: bool,
+    lora_path: Option<&Path>,
+    lora_scale: f32,
+) -> String {
+    let base = if is_prism_ternary {
+        "PrismML llama.cpp"
+    } else {
+        "Turbo llama.cpp"
+    };
+    if let Some(p) = lora_path.filter(|p| p.exists()) {
+        let lora_name = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("LoRA");
+        if (lora_scale - 1.0).abs() > 0.01 {
+            format!("{} + {} ({:.2}x)", base, lora_name, lora_scale)
+        } else {
+            format!("{} + {}", base, lora_name)
+        }
+    } else {
+        base.to_string()
+    }
+}
+
 fn launch_turbo_server(
     model: &ModelEntry,
     plan: &AutoLaunchPlan,
+    lora_path: Option<&Path>,
+    lora_scale: f32,
     server_child: &mut ChildGuard,
     cancel_flag: &AtomicBool,
 ) -> Result<(), String> {
@@ -995,6 +1078,7 @@ fn launch_turbo_server(
     for ot in &plan.override_tensors {
         cmd.arg("-ot").arg(ot);
     }
+    cmd.args(turbo_lora_args(lora_path, lora_scale));
 
     #[cfg(windows)]
     {
@@ -1399,5 +1483,47 @@ mod tests {
     fn turbo_ngl_args_handles_prism_fit_sentinel_and_explicit_layers() {
         assert_eq!(turbo_ngl_args(-1), vec!["-ngl", "99", "-fit", "on"]);
         assert_eq!(turbo_ngl_args(24), vec!["-ngl", "24"]);
+    }
+
+    #[test]
+    fn turbo_lora_args_formats_default_and_scaled_paths() {
+        assert!(turbo_lora_args(None, 1.0).is_empty());
+
+        let missing = std::env::temp_dir().join("nonexistent-cyber-lora-12345.gguf");
+        assert!(turbo_lora_args(Some(&missing), 1.0).is_empty());
+        assert!(turbo_lora_args(Some(&missing), 0.75).is_empty());
+
+        let tmp = std::env::temp_dir().join(format!("test-lora-{}.gguf", std::process::id()));
+        std::fs::write(&tmp, b"GGUF").unwrap();
+
+        assert_eq!(
+            turbo_lora_args(Some(&tmp), 1.0),
+            vec!["--lora".to_string(), tmp.display().to_string()]
+        );
+        assert_eq!(
+            turbo_lora_args(Some(&tmp), 1.005),
+            vec!["--lora".to_string(), tmp.display().to_string()]
+        );
+        assert_eq!(
+            turbo_lora_args(Some(&tmp), 0.75),
+            vec![
+                "--lora-scaled".to_string(),
+                format!("{}:0.75", tmp.display())
+            ]
+        );
+        assert_eq!(
+            turbo_lora_args(Some(&tmp), 1.5),
+            vec![
+                "--lora-scaled".to_string(),
+                format!("{}:1.50", tmp.display())
+            ]
+        );
+
+        let label = format_turbo_backend_label(false, Some(&tmp), 1.0);
+        assert!(label.starts_with("Turbo llama.cpp + test-lora-"));
+        let scaled_label = format_turbo_backend_label(false, Some(&tmp), 0.8);
+        assert!(scaled_label.ends_with("(0.80x)"));
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }
